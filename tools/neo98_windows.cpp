@@ -436,7 +436,11 @@ int main(int argc, char **argv)
             if (drive.cdrom) { shell_state.cdrom = drive.directory; shell_state.cdrom_letter = drive.letter; }
         }
     // A file of the PC as the guest names it: in a mounted folder, or else
-    // its own folder becomes the next free drive.
+    // its own folder becomes the next free drive. That drive comes without
+    // WM_DEVICECHANGE: Explorer answers the arrival of a drive with a folder
+    // window of it, which nobody asked for who opened a file, and which takes
+    // the screen from a program in full screen. The drives of the Drives menu
+    // are announced.
     const auto map_host_file = [&](const std::string &path, std::string &guest) {
         guest = GuestPath(path, roots);
         if (!guest.empty()) return true;
@@ -454,7 +458,7 @@ int main(int argc, char **argv)
                 Volume::Mount(letter, drive.get(), Volume::Fixed, true);
                 roots[letter] = parent;
                 added_drives.push_back(std::move(drive));
-                session.app->ChangeMedium(letter);
+                session.app->ChangeMedium(letter, false);
                 guest = GuestPath(path, roots);
                 return !guest.empty();
             }

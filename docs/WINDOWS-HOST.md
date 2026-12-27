@@ -121,7 +121,11 @@ build/native-app/neo98-host.exe --help
 `--open-host` names a file of the PC; so do **File → Open program…** and a
 file dropped on the window. Such a file is opened where it lies when it is
 inside a mounted folder; otherwise its folder becomes the next free drive
-from F: on. An `.iso` or `.cue` is put into the CD-ROM drive instead.
+from F: on. Windows 98 is not told that this drive arrived: Explorer
+answers a new drive with a folder window of it, which would lie over the
+opened program and take the screen from one in full screen. A drive of
+the **Drives** menu is announced. An `.iso` or `.cue` is put into the
+CD-ROM drive instead.
 `C:\WINDOWS\NOTEPAD.EXE` exists on both sides, which is why the two
 options are separate.
 
