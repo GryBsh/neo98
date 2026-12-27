@@ -1,0 +1,322 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// The Win32 part of the Windows host's window (tools/host_windows/window_shell.h):
+// its menu bar, the dialogs of the menu's items and the clipboard. Compiled
+// against the real Windows headers, without the POSIX layer.
+#define SDL_MAIN_HANDLED
+#include "window_shell.h"
+#include <SDL.h>
+#include <SDL_syswm.h>
+#include <windows.h>
+#include <shobjidl.h>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+
+namespace WindowShell
+{
+namespace
+{
+enum : unsigned
+{
+    IdOpen = 100, IdQuit,
+    IdCut, IdCopy, IdPaste,
+    IdPause, IdReboot, IdCtrlAltDelete, IdStartMenu, IdReport,
+    IdScale1, IdScale2, IdScale3, IdScale4, IdFullscreen,
+    IdDriveD, IdCdromImage, IdCdromFolder, IdEject,
+    IdNetwork,
+};
+HWND window = nullptr;
+HMENU bar = nullptr;
+WNDPROC previous = nullptr;
+std::deque<Request> requests;
+State shown;
+bool shown_once = false;
+
+std::wstring Wide(const std::string &text)
+{
+    const int count = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, nullptr, 0);
+    if (count <= 1) return {};
+    std::wstring wide(size_t(count - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, wide.data(), count);
+    return wide;
+}
+std::string Narrow(const wchar_t *text)
+{
+    const int count = WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
+    if (count <= 1) return {};
+    std::string narrow(size_t(count - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text, -1, narrow.data(), count, nullptr, nullptr);
+    return narrow;
+}
+// The file or folder a person picks; empty when they close the dialog.
+std::string Pick(const wchar_t *title, bool folder, const COMDLG_FILTERSPEC *types, unsigned type_count)
+{
+    std::string path;
+    const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    IFileOpenDialog *dialog = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog))))
+    {
+        FILEOPENDIALOGOPTIONS options = 0;
+        dialog->GetOptions(&options);
+        dialog->SetOptions(options | FOS_FORCEFILESYSTEM | (folder ? FOS_PICKFOLDERS : FOS_FILEMUSTEXIST));
+        dialog->SetTitle(title);
+        if (!folder && type_count) dialog->SetFileTypes(type_count, types);
+        if (SUCCEEDED(dialog->Show(window)))
+        {
+            IShellItem *item = nullptr;
+            if (SUCCEEDED(dialog->GetResult(&item)))
+            {
+                wchar_t *name = nullptr;
+                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &name)) && name)
+                {
+                    path = Narrow(name);
+                    CoTaskMemFree(name);
+                }
+                item->Release();
+            }
+        }
+        dialog->Release();
+    }
+    if (SUCCEEDED(initialized)) CoUninitialize();
+    return path;
+}
+void Queue(Action action, int value = 0, std::string path = {}) { requests.push_back({action, value, std::move(path)}); }
+// An item that asks for a file first: `given` stands in for the dialog.
+void QueuePath(Action action, const char *given, const wchar_t *title, bool folder,
+               const COMDLG_FILTERSPEC *types = nullptr, unsigned type_count = 0)
+{
+    std::string path = given ? given : Pick(title, folder, types, type_count);
+    if (!path.empty()) Queue(action, 0, std::move(path));
+}
+bool Command(unsigned id, const char *path = nullptr)
+{
+    static const COMDLG_FILTERSPEC programs[] = {
+        {L"Programs and CD images", L"*.exe;*.com;*.bat;*.pif;*.lnk;*.iso;*.cue"}, {L"All files", L"*.*"}};
+    static const COMDLG_FILTERSPEC images[] = {{L"CD images", L"*.iso;*.cue"}, {L"All files", L"*.*"}};
+    switch (id)
+    {
+    case IdOpen: QueuePath(Action::Open, path, L"Open program", false, programs, 2); return true;
+    case IdQuit: Queue(Action::Quit); return true;
+    case IdCut: Queue(Action::Edit, 'X'); return true;
+    case IdCopy: Queue(Action::Edit, 'C'); return true;
+    case IdPaste: Queue(Action::Edit, 'V'); return true;
+    case IdPause: Queue(Action::Pause); return true;
+    case IdReboot: Queue(Action::Reboot); return true;
+    case IdCtrlAltDelete: Queue(Action::CtrlAltDelete); return true;
+    case IdStartMenu: Queue(Action::StartMenu); return true;
+    case IdReport: Queue(Action::Report); return true;
+    case IdScale1: case IdScale2: case IdScale3: case IdScale4: Queue(Action::Scale, int(id - IdScale1) + 1); return true;
+    case IdFullscreen: Queue(Action::Fullscreen); return true;
+    case IdDriveD: QueuePath(Action::ChooseDriveD, path, L"Folder for drive D:", true); return true;
+    case IdCdromImage: QueuePath(Action::InsertCdrom, path, L"CD-ROM image", false, images, 2); return true;
+    case IdCdromFolder: QueuePath(Action::InsertCdrom, path, L"Folder as CD-ROM", true); return true;
+    case IdEject: Queue(Action::EjectCdrom); return true;
+    case IdNetwork: Queue(Action::Network); return true;
+    }
+    return false;
+}
+LRESULT CALLBACK Procedure(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
+{
+    // A choice in the menu bar; accelerators and controls have none here.
+    if (message == WM_COMMAND && !lparam && HIWORD(wparam) == 0 && Command(LOWORD(wparam))) return 0;
+    // Alt and F10 are keys of the guest: they do not open this menu bar.
+    if (message == WM_SYSCOMMAND && (wparam & 0xfff0) == SC_KEYMENU) return 0;
+    return CallWindowProcW(previous, hwnd, message, wparam, lparam);
+}
+HMENU Popup(HMENU parent, const wchar_t *title)
+{
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(parent, MF_POPUP, reinterpret_cast<UINT_PTR>(menu), title);
+    return menu;
+}
+// The last part of a path, for the text of a menu item.
+std::wstring Leaf(const std::string &path)
+{
+    const auto slash = path.find_last_of("/\\");
+    return Wide(slash == std::string::npos || slash + 1 >= path.size() ? path : path.substr(slash + 1));
+}
+void SetText(unsigned id, const std::wstring &text)
+{
+    MENUITEMINFOW info{};
+    info.cbSize = sizeof info;
+    info.fMask = MIIM_STRING;
+    info.dwTypeData = const_cast<wchar_t *>(text.c_str());
+    SetMenuItemInfoW(bar, id, FALSE, &info);
+}
+// Another program may hold the clipboard for a moment.
+bool OpenIt()
+{
+    for (unsigned attempt = 0; attempt < 8; ++attempt)
+    {
+        if (OpenClipboard(window)) return true;
+        Sleep(2);
+    }
+    return false;
+}
+HGLOBAL Block(const void *bytes, size_t count, size_t zeros)
+{
+    HGLOBAL block = GlobalAlloc(GMEM_MOVEABLE, count + zeros);
+    if (!block) return nullptr;
+    auto *out = static_cast<unsigned char *>(GlobalLock(block));
+    if (!out) { GlobalFree(block); return nullptr; }
+    memcpy(out, bytes, count);
+    memset(out + count, 0, zeros);
+    GlobalUnlock(block);
+    return block;
+}
+}
+
+void Console()
+{
+    const auto usable = [](DWORD which) {
+        HANDLE handle = GetStdHandle(which);
+        return handle && handle != INVALID_HANDLE_VALUE && GetFileType(handle) != FILE_TYPE_UNKNOWN;
+    };
+    const bool output = usable(STD_OUTPUT_HANDLE), error = usable(STD_ERROR_HANDLE);
+    if ((output && error) || !AttachConsole(ATTACH_PARENT_PROCESS)) return;
+    if (!output) freopen("CONOUT$", "w", stdout);
+    if (!error) freopen("CONOUT$", "w", stderr);
+}
+bool Attach(SDL_Window *sdl_window)
+{
+    SDL_SysWMinfo info;
+    SDL_VERSION(&info.version);
+    if (!sdl_window || !SDL_GetWindowWMInfo(sdl_window, &info) || info.subsystem != SDL_SYSWM_WINDOWS) return false;
+    window = info.info.win.window;
+    bar = CreateMenu();
+    HMENU file = Popup(bar, L"&File");
+    AppendMenuW(file, MF_STRING, IdOpen, L"&Open program...");
+    AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(file, MF_STRING, IdQuit, L"&Quit");
+    HMENU edit = Popup(bar, L"&Edit");
+    AppendMenuW(edit, MF_STRING, IdCut, L"Cu&t");
+    AppendMenuW(edit, MF_STRING, IdCopy, L"&Copy");
+    AppendMenuW(edit, MF_STRING, IdPaste, L"&Paste");
+    HMENU machine = Popup(bar, L"&Machine");
+    AppendMenuW(machine, MF_STRING, IdPause, L"&Pause");
+    AppendMenuW(machine, MF_STRING, IdReboot, L"&Restart");
+    AppendMenuW(machine, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(machine, MF_STRING, IdCtrlAltDelete, L"Send Ctrl+Alt+&Delete");
+    AppendMenuW(machine, MF_STRING, IdStartMenu, L"&Start menu");
+    AppendMenuW(machine, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(machine, MF_STRING, IdReport, L"&Write crash report");
+    HMENU view = Popup(bar, L"&View");
+    AppendMenuW(view, MF_STRING, IdScale1, L"Scale &1x");
+    AppendMenuW(view, MF_STRING, IdScale2, L"Scale &2x");
+    AppendMenuW(view, MF_STRING, IdScale3, L"Scale &3x");
+    AppendMenuW(view, MF_STRING, IdScale4, L"Scale &4x");
+    AppendMenuW(view, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(view, MF_STRING, IdFullscreen, L"&Full screen\tF11");
+    HMENU drives = Popup(bar, L"&Drives");
+    AppendMenuW(drives, MF_STRING, IdDriveD, L"Folder as drive &D:...");
+    AppendMenuW(drives, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(drives, MF_STRING, IdCdromImage, L"Insert CD-ROM &image...");
+    AppendMenuW(drives, MF_STRING, IdCdromFolder, L"Insert &folder as CD-ROM...");
+    AppendMenuW(drives, MF_STRING, IdEject, L"&Eject CD-ROM");
+    HMENU network = Popup(bar, L"&Network");
+    AppendMenuW(network, MF_STRING, IdNetwork, L"&Internet connected");
+    previous = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(Procedure)));
+    SetMenu(window, bar);
+    shown_once = false;
+    return true;
+}
+void ShowMenu(bool show)
+{
+    if (!window || !bar) return;
+    if ((GetMenu(window) != nullptr) == show) return;
+    SetMenu(window, show ? bar : nullptr);
+}
+void Update(const State &state)
+{
+    if (!bar || (shown_once && state == shown)) return;
+    shown = state; shown_once = true;
+    CheckMenuItem(bar, IdPause, state.paused ? MF_CHECKED : MF_UNCHECKED);
+    CheckMenuItem(bar, IdFullscreen, state.fullscreen ? MF_CHECKED : MF_UNCHECKED);
+    CheckMenuItem(bar, IdNetwork, state.online ? MF_CHECKED : MF_UNCHECKED);
+    CheckMenuRadioItem(bar, IdScale1, IdScale4, IdScale1 + (state.scale >= 1 && state.scale <= 4 ? state.scale - 1 : 0), MF_BYCOMMAND);
+    EnableMenuItem(bar, IdEject, state.cdrom.empty() ? MF_GRAYED : MF_ENABLED);
+    SetText(IdEject, state.cdrom.empty() ? std::wstring(L"&Eject CD-ROM")
+                                         : L"&Eject " + std::wstring(1, wchar_t(state.cdrom_letter ? state.cdrom_letter : L'E')) +
+                                           L": (" + Leaf(state.cdrom) + L")");
+    SetText(IdDriveD, state.drive_d.empty() ? std::wstring(L"Folder as drive &D:...")
+                                            : L"Folder as drive &D: (" + Leaf(state.drive_d) + L")...");
+}
+bool Next(Request &request)
+{
+    if (requests.empty()) return false;
+    request = std::move(requests.front()); requests.pop_front(); return true;
+}
+void Post(const Request &request) { requests.push_back(request); }
+bool Perform(const char *name, const char *path)
+{
+    static const struct { const char *name; unsigned id; } items[] = {
+        {"open", IdOpen}, {"quit", IdQuit}, {"cut", IdCut}, {"copy", IdCopy}, {"paste", IdPaste},
+        {"pause", IdPause}, {"reboot", IdReboot}, {"ctrl-alt-delete", IdCtrlAltDelete}, {"start-menu", IdStartMenu},
+        {"report", IdReport}, {"scale1", IdScale1}, {"scale2", IdScale2}, {"scale3", IdScale3}, {"scale4", IdScale4},
+        {"fullscreen", IdFullscreen}, {"drive-d", IdDriveD}, {"cdrom", IdCdromImage}, {"eject", IdEject},
+        {"network", IdNetwork}};
+    for (const auto &item : items)
+        if (name && !strcmp(name, item.name)) return Command(item.id, path && *path ? path : nullptr);
+    return false;
+}
+void Notice(const char *title, const char *message)
+{
+    fprintf(stderr, "NEO98 HOST notice %s: %s\n", title, message);
+    if (window) MessageBoxW(window, Wide(message).c_str(), Wide(title).c_str(), MB_OK | MB_ICONINFORMATION);
+}
+
+unsigned ClipboardSequence() { return GetClipboardSequenceNumber(); }
+unsigned ClipboardKinds()
+{
+    return (IsClipboardFormatAvailable(CF_UNICODETEXT) ? 1u : 0u) | (IsClipboardFormatAvailable(CF_DIB) ? 4u : 0u);
+}
+bool ClipboardText(std::u16string &text)
+{
+    text.clear();
+    if (!OpenIt()) return false;
+    bool found = false;
+    if (HANDLE block = GetClipboardData(CF_UNICODETEXT))
+        if (const auto *units = static_cast<const char16_t *>(GlobalLock(block)))
+        {
+            const size_t capacity = GlobalSize(block) / 2;
+            size_t count = 0;
+            while (count < capacity && units[count]) ++count;
+            text.assign(units, count);
+            GlobalUnlock(block);
+            found = true;
+        }
+    CloseClipboard();
+    return found;
+}
+bool ClipboardImage(std::vector<unsigned char> &dib)
+{
+    dib.clear();
+    if (!OpenIt()) return false;
+    if (HANDLE block = GetClipboardData(CF_DIB))
+        if (const auto *bytes = static_cast<const unsigned char *>(GlobalLock(block)))
+        {
+            dib.assign(bytes, bytes + GlobalSize(block));
+            GlobalUnlock(block);
+        }
+    CloseClipboard();
+    return dib.size() >= sizeof(BITMAPINFOHEADER);
+}
+bool SetClipboard(const char16_t *text, unsigned units, const unsigned char *dib, unsigned dib_bytes)
+{
+    if (!OpenIt()) return false;
+    EmptyClipboard();
+    bool okay = true;
+    if (text)
+    {
+        HGLOBAL block = Block(text, size_t(units) * 2, 2);
+        if (!block || !SetClipboardData(CF_UNICODETEXT, block)) { okay = false; if (block) GlobalFree(block); }
+    }
+    if (dib && dib_bytes)
+    {
+        HGLOBAL block = Block(dib, dib_bytes, 0);
+        if (!block || !SetClipboardData(CF_DIB, block)) { okay = false; if (block) GlobalFree(block); }
+    }
+    CloseClipboard();
+    return okay;
+}
+}

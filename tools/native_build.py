@@ -14,7 +14,6 @@ Only artifacts/manifests are stored; no source/build trees are copied or scanned
 """
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-import fcntl
 import hashlib
 import json
 import os
@@ -25,6 +24,8 @@ import subprocess
 import sys
 import tempfile
 import time
+
+import host_lock as fcntl
 
 
 def _hash(path):
@@ -54,7 +55,9 @@ def _dependencies(path, root):
     tokens, token, index = [], [], 0
     while index < len(text):
         char = text[index]
-        if char == "\\" and index + 1 < len(text):
+        if char == "\\" and index + 1 < len(text) and (os.sep == "/" or text[index + 1] in " #"):
+            # On Windows a backslash also separates directories, and clang
+            # writes it as it is; there it escapes a space or a number sign only.
             index += 1
             token.append(text[index])
         elif char == "$" and text[index:index + 2] == "$$":
@@ -98,6 +101,8 @@ def _compiler(env, root):
         return subprocess.check_output([executable, option], cwd=root, env=env, text=True).strip()
     version, driver, resources = query("--version"), query("-print-prog-name=clang"), query("-print-resource-dir")
     driver_path = Path(driver) if Path(driver).is_absolute() else Path(shutil.which(driver, path=env.get("PATH", os.defpath)) or executable)
+    if not driver_path.is_file() and Path(str(driver_path) + ".exe").is_file():
+        driver_path = Path(str(driver_path) + ".exe")    # Windows: clang names its driver without the suffix
     return executable, {"executable": executable, "sha256": _hash(executable),
                         "driver": str(driver_path), "driver_sha256": _hash(driver_path),
                         "version": version, "resources": resources}

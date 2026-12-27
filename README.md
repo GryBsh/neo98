@@ -159,6 +159,19 @@ build/Neo98.AppDir/AppRun
 
 This builds the same package as the release, in `build/Neo98.AppDir`.
 
+### Windows
+
+An experimental build for 64-bit Windows 10 and 11, made with MSYS2. In its UCRT64 shell, after installing the packages that [docs/WINDOWS-HOST.md](docs/WINDOWS-HOST.md) lists:
+
+```sh
+git clone https://github.com/horvath456/neo98.git
+cd neo98
+python neo98.py setup --iso 'D:\ISOs\Windows 98 Second Edition.iso'
+python neo98.py run
+```
+
+There is no download for Windows yet, and 3D graphics, MS-DOS programs, game machines and seamless mode are missing there.
+
 [docs/BUILDING.md](docs/BUILDING.md) has the details, including running Neo98 from the command line. [ARCHITECTURE.md](ARCHITECTURE.md) explains how Neo98 works inside, and [docs/ARM64-APPS.md](docs/ARM64-APPS.md) shows how to write native ARM64 programs for it.
 
 ## License

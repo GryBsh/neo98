@@ -47,7 +47,7 @@ def comparison_assets():
     if _assets_locked:  # a generator that asks again from inside
         importlib.import_module('unicorn_assets').generate()
         return
-    import fcntl
+    import host_lock as fcntl
     (ROOT / 'build').mkdir(exist_ok=True)
     with open(ROOT / 'build/comparison-assets.lock', 'w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -70,6 +70,10 @@ def unicorn_library():
     if native_x64():
         return None
     from build_unicorn_host import library
+    if windows_x64():
+        # The link takes the import library; the DLL goes beside the program
+        # (engine_runtime), where Windows looks for it first.
+        return Path(str(library()) + '.a')
     return library()
 
 
@@ -77,8 +81,138 @@ def native_x64():
     return sys.platform == 'linux' and platform.machine() == 'x86_64'
 
 
+def windows_x64():
+    """The Windows host: x86-64, built with clang of MSYS2 UCRT64, Unicorn as
+    its engine (docs/WINDOWS-HOST.md)."""
+    return sys.platform == 'win32' and platform.machine().lower() in ('amd64', 'x86_64')
+
+
+def executable(name):
+    """The file name of a runner: Windows starts only what ends in .exe."""
+    return name + '.exe' if sys.platform == 'win32' else name
+
+
+def private_name(binary):
+    """The name this process links `binary` under before it moves it into
+    place. On Windows that name has to end in .exe as well."""
+    if sys.platform == 'win32':
+        return binary.parent / f'.{os.getpid()}.{binary.name}'
+    return binary.parent / f'.{binary.name}.{os.getpid()}'
+
+
 def fiber_source():
+    if windows_x64():
+        return ROOT / 'src/fiber_x86_64_windows.S'
     return ROOT / ('src/fiber_x86_64.S' if native_x64() else 'src/fiber_aarch64.S')
+
+
+def host_layer_objects(cache):
+    """What every runner links beside the runtime for its host system. On
+    Windows that is the POSIX layer of tools/host_windows: the functions the
+    runtime and the hosts call and MinGW does not have. They are compiled
+    without the layer's own headers, against the real ones of Windows."""
+    if not windows_x64():
+        return []
+    from native_build import compile_objects
+    return [*compile_objects(ROOT, sorted((ROOT / 'tools/host_windows').glob('posix_*.cpp')),
+                             ['-std=c++17', '-O2', '-g', '-D_FILE_OFFSET_BITS=64', '-D_WIN32_WINNT=0x0A00'],
+                             neo98.tool_environment(), cache), windows_resources()]
+
+
+def windows_resources():
+    """The resources of a Windows program as an object to link: the manifest
+    (tools/host_windows/neo98.manifest) and the icon, made from
+    docs/images/icon.png. Rebuilt when either changes."""
+    import hashlib
+    manifest, picture = ROOT / 'tools/host_windows/neo98.manifest', ROOT / 'docs/images/icon.png'
+    out = ROOT / 'build/native-app/windows-resources'
+    out.mkdir(parents=True, exist_ok=True)
+    stamp = hashlib.sha256(manifest.read_bytes() + picture.read_bytes() + b'resources 1').hexdigest()
+    target, mark = out / 'resources.o', out / 'resources.stamp'
+    if target.is_file() and mark.is_file() and mark.read_text() == stamp:
+        return target
+    from PIL import Image
+    icon = out / f'.{os.getpid()}.neo98.ico'
+    Image.open(picture).convert('RGBA').save(icon, format='ICO', sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (256, 256)])
+    os.replace(icon, out / 'neo98.ico')
+    script = out / 'resources.rc'
+    # 24 is RT_MANIFEST; SDL takes the first icon of the program for its window.
+    script.write_text(f'1 ICON "{(out / "neo98.ico").as_posix()}"\n1 24 "{manifest.as_posix()}"\n', encoding='utf-8')
+    temporary = out / f'.{os.getpid()}.resources.o'
+    subprocess.run(['llvm-windres', str(script), '-O', 'coff', '-o', str(temporary)], cwd=ROOT,
+                   env=neo98.tool_environment(), check=True)
+    os.replace(temporary, target)
+    mark.write_text(stamp)
+    return target
+
+
+def engine_link_flags(library):
+    """The link flags of a runner for its engine and its system libraries."""
+    if windows_x64():
+        # One program file that needs nothing of MSYS2 at run time: the C++
+        # runtime and winpthreads are linked in. Unicorn stays a DLL.
+        return ['-fuse-ld=lld', '-static', '-lws2_32', '-liphlpapi']
+    return ['-Wl,-rpath,' + str(library.parent)] if library else ['-ldl', '-pthread']
+
+
+def engine_runtime(binary, library):
+    """Put what the runner loads when it starts beside it: on Windows the
+    Unicorn DLL, which has no rpath to be found by."""
+    if not windows_x64() or library is None:
+        return
+    source, target = library.parent / 'libunicorn.dll', Path(binary).parent / 'libunicorn.dll'
+    if not target.is_file() or target.read_bytes() != source.read_bytes():
+        temporary = target.parent / f'.{os.getpid()}.libunicorn.dll'
+        shutil.copyfile(source, temporary)
+        os.replace(temporary, target)
+
+
+def windows_sdl():
+    """SDL2 of MSYS2 for the Windows window host: the include flags, the
+    import library and the DLLs the program loads when it starts. sdl2-config
+    is a shell script and names MSYS paths, so the files are taken from the
+    folder of the compiler. SDL2 there is sdl2-compat, which loads SDL3, and
+    SDL3 loads iconv."""
+    compiler = shutil.which('clang++', path=neo98.tool_environment()['PATH'])
+    prefix = Path(compiler).resolve().parent.parent
+    include, library = prefix / 'include/SDL2', prefix / 'lib/libSDL2.dll.a'
+    runtime = [prefix / 'bin' / name for name in ('SDL2.dll', 'SDL3.dll', 'libiconv-2.dll')]
+    runtime = [path for path in runtime if path.is_file()]
+    if not (include / 'SDL.h').is_file() or not library.is_file() or not runtime:
+        raise RuntimeError('Missing SDL2. In MSYS2 UCRT64: pacman -S mingw-w64-ucrt-x86_64-sdl2-compat')
+    return ['-I' + include.as_posix()], library, runtime
+
+
+def beside(binary, files):
+    """Copies of `files` beside `binary`, renewed when they differ."""
+    for source in files:
+        target = Path(binary).parent / source.name
+        if target.is_file() and target.stat().st_size == source.stat().st_size \
+                and target.stat().st_mtime_ns == source.stat().st_mtime_ns:
+            continue
+        temporary = target.parent / f'.{os.getpid()}.{source.name}'
+        shutil.copy2(source, temporary)
+        os.replace(temporary, target)
+
+
+def build_windows_host(name, replaced, sanitized):
+    """The window host of Windows, tools/neo98_windows.cpp: the runtime of
+    build_fast with SDL2 and the Win32 part of the window
+    (tools/host_windows/window_shell.cpp), which is compiled without the
+    POSIX layer. docs/WINDOWS-HOST.md."""
+    if sanitized:
+        raise RuntimeError('The Windows host has no sanitizer build')
+    from native_build import compile_objects
+    cflags, library, runtime = windows_sdl()
+    shell = compile_objects(ROOT, [ROOT / 'tools/host_windows/window_shell.cpp'],
+                            ['-std=c++17', '-O2', '-g', '-D_WIN32_WINNT=0x0A00', *cflags],
+                            neo98.tool_environment(), ROOT / 'build/native-app/object-cache-fast')
+    # -mwindows: no console window opens with the program; started from a
+    # terminal it writes there (WindowShell::Console).
+    binary = build_fast('neo98_windows.cpp', name, compile_flags=cflags, link_flags=[str(library), '-mwindows', '-lole32', '-luuid'],
+                        extra_inputs=shell, replaced=replaced)
+    beside(binary, runtime)
+    return binary
 
 
 def runtime_sources():
@@ -103,6 +237,23 @@ def dos_vm_objects(flags, cache):
 
 
 
+def run_link(arguments, temporary, env):
+    """Run clang++ with the arguments of a link. Windows limits a command line
+    to 32767 characters, fewer than the objects of the runtime need, so the
+    arguments go through a response file there."""
+    if sys.platform != 'win32':
+        subprocess.run(['clang++', *arguments], cwd=ROOT, env=env, check=True)
+        return
+    response = Path(str(temporary) + '.rsp')
+    try:
+        # Quoted as a GNU command line, which is how clang++ reads the file.
+        response.write_text('\n'.join('"' + argument.replace('\\', '\\\\').replace('"', '\\"') + '"'
+                                      for argument in arguments) + '\n', encoding='utf-8')
+        subprocess.run(['clang++', '@' + str(response)], cwd=ROOT, env=env, check=True)
+    finally:
+        response.unlink(missing_ok=True)
+
+
 def link_runner(flags, compile_flags, source, inputs, link_flags, temporary, env):
     """Compile tools/<source> and link it with the given inputs into temporary.
 
@@ -115,8 +266,8 @@ def link_runner(flags, compile_flags, source, inputs, link_flags, temporary, env
     try:
         subprocess.run(['clang++', *flags, *compile_flags, '-c', str(ROOT / 'tools' / source), '-o', str(obj)],
                        cwd=ROOT, env=env, check=True)
-        subprocess.run(['clang++', *flags, str(obj), *map(str, (i for i in inputs if i is not None)), *link_flags, '-o', str(temporary)],
-                       cwd=ROOT, env=env, check=True)
+        run_link([*flags, str(obj), *map(str, (i for i in inputs if i is not None)), *link_flags, '-o', str(temporary)],
+                 temporary, env)
         sign_for_hypervisor(temporary)
     finally:
         obj.unlink(missing_ok=True)
@@ -163,11 +314,10 @@ def cached_runner(binary, flags, compile_flags, source, inputs, link_flags, env,
         if reuse:
             yield None
             return
-        temporary = binary.parent / f'.{binary.name}.{os.getpid()}'
+        temporary = private_name(binary)
         try:
-            subprocess.run(['clang++', *flags, str(runner), *map(str, inputs),
-                            *map(str, link_flags), '-o', str(temporary)],
-                           cwd=ROOT, env=env, check=True)
+            run_link([*flags, str(runner), *map(str, inputs), *map(str, link_flags), '-o', str(temporary)],
+                     temporary, env)
             sign_for_hypervisor(temporary)
             yield temporary
             outputs = [binary, *[Path(str(binary) + suffix) for suffix in sidecars]]
@@ -367,6 +517,8 @@ def unicorn_link(library):
     libraries of the native engine instead, which engine_link_extra adds."""
     if native_x64():
         return ['-ldl', '-pthread']
+    if windows_x64():
+        return [str(library), *engine_link_flags(library)]
     return [str(library), '-Wl,-rpath,' + str(Path(library).parent)]
 
 
@@ -398,6 +550,15 @@ def object_directory(content=False):
     directory.mkdir(parents=True, exist_ok=True)
     for name, artifact in zip([fiber_source().name + '.o'] + [f'{s}.cpp.o' for s in runtime_sources()], objects):
         link = directory / name
+        if sys.platform == 'win32':
+            # A hard link: Windows keeps symbolic links for administrators.
+            if link.is_file() and os.path.samefile(link, artifact):
+                continue
+            temporary = directory / f'.{name}.{os.getpid()}'
+            temporary.unlink(missing_ok=True)
+            os.link(artifact, temporary)
+            os.replace(temporary, link)
+            continue
         if link.is_symlink() and os.readlink(link) == str(artifact):
             continue
         # Several tests at once ask for the directory: each link is replaced
@@ -425,7 +586,7 @@ def build_test(source, name, *, prepare_assets=True, dos_vm=False, vulkan=None):
         neo98.message_table_assets()
     out = ROOT / 'build/native-app'
     out.mkdir(exist_ok=True)
-    binary = out / name
+    binary = out / executable(name)
     library = unicorn_library()
     env = neo98.tool_environment()
     objects = runtime_objects()
@@ -440,19 +601,29 @@ def build_test(source, name, *, prepare_assets=True, dos_vm=False, vulkan=None):
         extra += vulkan_objects()
         frameworks += ['-lvulkan']
     extra += fex_objects(FLAGS, out / 'object-cache')
+    extra += host_layer_objects(out / 'object-cache')
     machine, machine_frameworks = arm64_objects(FLAGS, out / 'object-cache')
     extra += machine
     frameworks = [*frameworks, *machine_frameworks]
     # Two tests may want the same runner at the same time: link to a private
     # name and move it into place, so neither reads a half-written binary.
-    temporary = out / f'.{name}.{os.getpid()}'
+    temporary = private_name(binary)
     link_runner(FLAGS, [*stamp_flags(FLAGS), *gpu_flags], source, [*objects, *metal, *extra, library],
-                [*(['-Wl,-rpath,' + str(library.parent)] if library else ['-ldl', '-pthread']), *frameworks], temporary, env)
+                [*engine_link_flags(library), *frameworks], temporary, env)
     os.replace(temporary, binary)
+    engine_runtime(binary, library)
     return binary
 
 
 FAST_FLAGS = ['-std=c++17', '-O2', '-g', '-Werror=implicit-fallthrough']
+if windows_x64():
+    # The headers of tools/host_windows/posix come before those of MinGW and
+    # add what POSIX has and Windows lacks (docs/WINDOWS-HOST.md). The
+    # sanitizers stay out: the layer replaces free(), which the address
+    # sanitizer of Windows has to replace itself.
+    WINDOWS_FLAGS = ['-D_FILE_OFFSET_BITS=64', '-D_WIN32_WINNT=0x0A00', '-Itools/host_windows/posix']
+    FLAGS = [flag for flag in FLAGS if not flag.startswith('-fsanitize')] + WINDOWS_FLAGS
+    FAST_FLAGS += WINDOWS_FLAGS
 if native_x64():
     FLAGS += ['-DNEO98_NO_UNICORN']
     FAST_FLAGS += ['-DNEO98_NO_UNICORN']
@@ -474,6 +645,9 @@ if native_x64():
     # LLVM 18 runs O2 through an explicit pipeline without globalopt.
     # The globals then retain the objects described by their DWARF types.
     STATE_FLAGS = ['-fstandalone-debug', '--neo98-state-layout']
+if windows_x64():
+    # The Windows host keeps no saved states, so it needs no layout table.
+    STATE_FLAGS = []
 
 
 def state_layout(binary, cache_name='object-cache-fast'):
@@ -575,7 +749,7 @@ def build_fast(source, name, *, compile_flags=(), link_flags=(), extra_inputs=()
     replaced: {name of a source of src/: a changed copy of it}, as in build_host.
     """
     replaced = replaced or {}
-    hives_only = source in ('neo98_linux.cpp', 'neo98_cli.cpp', 'neo98_kms.cpp')
+    hives_only = source in ('neo98_linux.cpp', 'neo98_cli.cpp', 'neo98_kms.cpp', 'neo98_windows.cpp')
     # The headless probe of the tests and the runner of the Linux session's
     # cursor bounds are built as the hosts are too: they read the tables of
     # drive C: when they start (tools/probe_application.cpp,
@@ -611,21 +785,27 @@ def build_fast(source, name, *, compile_flags=(), link_flags=(), extra_inputs=()
     library = unicorn_library()
     metal, frameworks = host_metal_objects(fast_flags, out / 'object-cache-fast')
     metal = [*metal, *fex_objects(fast_flags, out / 'object-cache-fast')]
+    metal += host_layer_objects(out / 'object-cache-fast')
     if native_x64():
         metal += compile_objects(ROOT, [ROOT / 'tools/host_state_alloc_linux.cpp'], fast_flags, env, out / 'object-cache-fast')
     machine, machine_frameworks = arm64_objects(fast_flags, out / 'object-cache-fast')
     metal += machine
     frameworks = [*frameworks, *machine_frameworks]
-    binary = out / name
+    binary = out / executable(name)
+    if windows_x64() and source == 'neo98_cli.cpp':
+        # The console's code pages: glibc has iconv itself, MinGW a library.
+        link_flags = [*link_flags, '-liconv']
     if hives_only:
         release_dependencies(objects, out / 'object-cache-fast', binary)
     sidecars = ('.objects.json', '.layout') if source == 'neo98_linux.cpp' else (
         ('.objects.json',) if native_x64() else ())
     with cached_runner(binary, fast_flags, [*stamp_flags(fast_flags), *compile_flags],
                        source, [*metal, library, *extra_inputs],
-                       [*(['-Wl,-rpath,' + str(library.parent)] if library else ['-ldl', '-pthread']),
-                        *frameworks, *map(str, objects), *link_flags], env,
+                       [*map(str, objects), *link_flags, *engine_link_flags(library), *frameworks]
+                       if windows_x64() else
+                       [*engine_link_flags(library), *frameworks, *map(str, objects), *link_flags], env,
                        out / 'object-cache-fast', sidecars) as temporary:
+        engine_runtime(binary, library)
         if temporary is None:
             return binary
         if native_x64():
@@ -668,6 +848,8 @@ def build_host(source='neo98_host.cpp', name='neo98-host', replaced=None, saniti
     runtime_content: load DLL/font resources from C:, always enabled for the
     Mac host; tests can also select it to exercise the release resource path.
     """
+    if windows_x64() and source == 'neo98_host.cpp':
+        return build_windows_host(name, replaced, sanitized)
     from build_host_devices import build as build_hardware_manager
     build_hardware_manager()
     host_media = with_host_media(host_media)

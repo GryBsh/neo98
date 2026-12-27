@@ -9,6 +9,10 @@ bool PlatformMemoryPages(unsigned&physical,unsigned&free){
  mach_port_deallocate(mach_task_self(),host);if(!okay)return false;available=static_cast<unsigned long long>(statistics.free_count)*page;
 #elif defined(__linux__)
  struct sysinfo info{};if(sysinfo(&info))return false;total=static_cast<unsigned long long>(info.totalram)*info.mem_unit;available=static_cast<unsigned long long>(info.freeram)*info.mem_unit;
+#elif defined(_WIN32)
+ // The pages of the host, through the POSIX layer (tools/host_windows).
+ const long pages=sysconf(_SC_PHYS_PAGES),unused=sysconf(_SC_AVPHYS_PAGES);if(pages<=0||unused<0)return false;
+ total=static_cast<unsigned long long>(pages)<<12;available=static_cast<unsigned long long>(unused)<<12;
 #endif
  if(available>total)available=total;total>>=12;available>>=12;if(!total||total>0xffffffffull)return false;
  physical=unsigned(total);free=unsigned(available);return true;

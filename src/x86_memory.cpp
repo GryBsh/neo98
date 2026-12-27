@@ -16,6 +16,8 @@
 #include <mach/mach.h>
 #elif defined(__linux__)
 #include <sys/sysinfo.h>
+#elif defined(_WIN32)
+#include <unistd.h>
 #endif
 #include <string.h>
 namespace X86
@@ -68,7 +70,7 @@ bool Application::EnsureSystemVmMemory()
         system_vm_storage = static_cast<unsigned char *>(storage);
     }
     system_vm_memory = system_vm_storage;
-#elif defined(__APPLE__) || defined(__linux__)
+#elif defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
     void *storage = nullptr;
     if (posix_memalign(&storage, 0x10000, 0x110000)) return false;
     system_vm_storage = static_cast<unsigned char *>(storage);

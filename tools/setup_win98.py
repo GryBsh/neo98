@@ -57,9 +57,11 @@ MILESTONES = {
 
 def require_commands():
     use_toolkit()
+    use_windows_qemu()
     missing = [name for name in TOOLS if not shutil.which(name)]
     if missing:
-        install = "sudo apt install qemu-system-x86 mtools cabextract tesseract-ocr" if sys.platform.startswith("linux") else BREW_LINE
+        install = ("sudo apt install qemu-system-x86 mtools cabextract tesseract-ocr" if sys.platform.startswith("linux")
+                   else WINDOWS_LINE if sys.platform == "win32" else BREW_LINE)
         raise RuntimeError("Missing " + ", ".join(missing) + ". Install: " + install)
 
 
@@ -124,7 +126,8 @@ def inspect_iso(iso):
 
 
 def private_write(path, data):
-    fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+    # O_BINARY: Windows would otherwise write a line end for every byte 10.
+    fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
     with os.fdopen(fd, "wb") as output:
         output.write(data)
 
@@ -144,11 +147,22 @@ def run(*args, **kwargs):
     return result
 
 
+def host_file(path, image):
+    """A host file and a FAT image as mtools arguments, and the directory the
+    command runs in. mtools takes "J:..." for one of its own DOS drives, so on
+    Windows the host file goes by its bare name, from its own directory."""
+    if sys.platform != "win32":
+        return str(path), str(image), None
+    return Path(path).name, os.path.abspath(str(image)), str(Path(path).parent)
+
+
 def fat_copy(image, content, destination, scratch):
-    source = scratch / destination.rsplit("/", 1)[-1]
+    # Without the "::" of a name in the root: Windows has no colon in file names.
+    source = scratch / destination.rsplit("/", 1)[-1].lstrip(":")
     private_write(source, content)
     try:
-        run("mcopy", "-o", "-i", str(image), str(source), destination)
+        name, image, where = host_file(source, image)
+        run("mcopy", "-o", "-i", image, name, destination, cwd=where)
     finally:
         source.unlink(missing_ok=True)
 
@@ -160,7 +174,11 @@ def dos_text(text):
 def prepare_disk(path):
     """Make a sparse, active FAT32 MBR disk that mtools and Setup both read."""
     with path.open("wb") as disk:
-        disk.truncate(DISK_BYTES)
+        if sys.platform == "win32":
+            import windows_host
+            windows_host.sparse_truncate(disk, DISK_BYTES)
+        else:
+            disk.truncate(DISK_BYTES)
     mbr = bytearray(SECTOR)
     count = DISK_BYTES // SECTOR - PARTITION_START
     mbr[446:462] = (bytes((0x80, 0, 1, 0, 0x0c, 0xfe, 0xff, 0xff))
@@ -265,6 +283,21 @@ HKLM,"Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce","NEO98Finish",,"C:\
 ''')
 
 
+def cabinet_file(cabinet, name, scratch):
+    """The bytes of one file of a cabinet."""
+    if sys.platform != "win32":
+        return subprocess.run(("cabextract", "-p", "-F", name, str(cabinet)),
+                              check=True, stdout=subprocess.PIPE).stdout
+    # The standard output of cabextract is a text stream on Windows, where
+    # every byte 10 leaves as 13 10; the file goes through a folder instead.
+    # That folder is the working directory: cabextract cannot create "J:/...".
+    with tempfile.TemporaryDirectory(dir=scratch) as folder:
+        subprocess.run(("cabextract", "-q", "-F", name, os.path.abspath(cabinet)),
+                       check=True, stdout=subprocess.DEVNULL, cwd=folder)
+        files = [path for path in Path(folder).rglob("*") if path.is_file()]
+        return files[0].read_bytes() if len(files) == 1 else b""
+
+
 def prepare_floppy(floppy, boot_image, product_key, scratch):
     private_write(floppy, boot_image)
     # JO.SYS is the CD's three-second boot selector. It defaults to the hard
@@ -273,9 +306,9 @@ def prepare_floppy(floppy, boot_image, product_key, scratch):
                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
         run("mdel", "-i", str(floppy), "::JO.SYS")
     boot_cab = scratch / "EBD.CAB"
-    run("mcopy", "-i", str(floppy), "::EBD.CAB", str(boot_cab))
-    system = subprocess.run(("cabextract", "-p", "-F", "SYS.COM", str(boot_cab)),
-                            check=True, stdout=subprocess.PIPE).stdout
+    name, image, where = host_file(boot_cab, floppy)
+    run("mcopy", "-i", image, "::EBD.CAB", name, cwd=where)
+    system = cabinet_file(boot_cab, "SYS.COM", scratch)
     if len(system) < 1000:
         raise RuntimeError("Boot image has no usable SYS.COM in EBD.CAB")
     fat_copy(floppy, system, "::SYS.COM", scratch)
@@ -345,6 +378,22 @@ def qemu_args(iso, disk, floppy, serial, monitor):
     return args
 
 
+def monitor_connection(monitor, timeout):
+    """A connection to the socket of QEMU's monitor."""
+    if sys.platform == "win32":
+        # Python has no AF_UNIX on Windows; QEMU and Windows do.
+        import windows_host
+        return windows_host.unix_socket(monitor, timeout)
+    connection = socket.socket(socket.AF_UNIX)
+    try:
+        connection.settimeout(timeout)
+        connection.connect(str(monitor))
+    except BaseException:
+        connection.close()
+        raise
+    return connection
+
+
 def monitor_reply(connection):
     # HMP echoes each keystroke. One recv can contain only its first byte;
     # keep the connection alive until the command's next prompt arrives.
@@ -363,9 +412,7 @@ def capture_screen(monitor, screen):
     screen.unlink(missing_ok=True)
     try:
         screen.touch(mode=0o600)
-        with socket.socket(socket.AF_UNIX) as connection:
-            connection.settimeout(3)
-            connection.connect(str(monitor))
+        with monitor_connection(monitor, 3) as connection:
             monitor_reply(connection)
             # Escape HMP quoted strings, including paths containing quotes.
             quoted = str(screen).replace("\\", "\\\\").replace('"', '\\"')
@@ -526,9 +573,7 @@ def run_setup(iso, disk, floppy, work, timeout, resume=False, preview=None, boot
 
 
 def send_keys(monitor, *keys):
-    with socket.socket(socket.AF_UNIX) as connection:
-        connection.settimeout(5)
-        connection.connect(str(monitor))
+    with monitor_connection(monitor, 5) as connection:
         monitor_reply(connection)
         for key in keys:
             connection.sendall(f"sendkey {key}\n".encode())
@@ -618,7 +663,7 @@ def _run_setup(iso, disk, floppy, work, timeout, resume, live, bootstrap=False):
                         handle_setup_dialog(monitor, screen, handled_dialogs)
                         next_screen_check = elapsed + 0.5
                     if elapsed >= next_report and "NEO98_SETUP_START" in seen:
-                        allocated = disk.stat().st_blocks * SECTOR // (1024 * 1024)
+                        allocated = allocated_bytes(disk) // (1024 * 1024)
                         print(f"setup: {int(elapsed // 60)} min elapsed, {allocated} MiB written to disk",
                               flush=True)
                         next_report += 60
@@ -670,6 +715,14 @@ def _run_setup(iso, disk, floppy, work, timeout, resume, live, bootstrap=False):
         raise RuntimeError(f"Windows Setup did not reach the first desktop; see {qemu_log} and {serial}")
 
 
+def allocated_bytes(path):
+    """What the sparse disk image occupies so far."""
+    if sys.platform == "win32":
+        import windows_host
+        return windows_host.allocated_bytes(path)
+    return path.stat().st_blocks * SECTOR
+
+
 def validate_disk(disk):
     volume = f"{disk}@@{PARTITION_OFFSET}"
     for file in ("::/Neo98.DONE", "::/WINDOWS/SYSTEM.DAT", "::/WINDOWS/USER.DAT",
@@ -719,6 +772,9 @@ def check_source_iso(folder, iso):
 def generate_assets(environment):
     """Everything the build derives from Win98 files, generated once from the folder."""
     python = str(ROOT / "build/analysis-venv/bin/python")
+    if sys.platform == "win32":
+        # The Python of MSYS2 carries the modules itself (neo98.py, analysis_python).
+        python = sys.executable
     run(python, str(ROOT / "tools/sync_win98_programs.py"), env=environment)
     if not (ROOT / "tools/import_win98.py").is_file():
         return  # Public hosts read resources from the installed tree at runtime.
@@ -1031,14 +1087,29 @@ def use_toolkit():
     os.environ["PATH"] = os.pathsep.join([str(kit / "bin"), os.environ.get("PATH", "")])
     if (kit / "share/tessdata").is_dir():
         os.environ["TESSDATA_PREFIX"] = str(kit / "share/tessdata")
+
+
+def use_windows_qemu():
+    """The QEMU installer for Windows does not put its folder on the PATH."""
+    if sys.platform != "win32" or shutil.which("qemu-system-i386"):
+        return
+    for root in (os.environ.get("ProgramFiles"), os.environ.get("ProgramW6432")):
+        if root and (Path(root) / "qemu/qemu-system-i386.exe").is_file():
+            os.environ["PATH"] = os.pathsep.join([os.environ.get("PATH", ""), str(Path(root) / "qemu")])
+            return
 TOOLS = ("qemu-system-i386", "mformat", "mcopy", "mdel", "mmd", "mdir", "cabextract", "tesseract")
 BREW_LINE = "brew install qemu mtools cabextract tesseract"
+WINDOWS_LINE = ("QEMU for Windows, and in MSYS2 UCRT64: pacman -S mingw-w64-ucrt-x86_64-mtools "
+                "mingw-w64-ucrt-x86_64-cabextract mingw-w64-ucrt-x86_64-tesseract-ocr "
+                "mingw-w64-ucrt-x86_64-tesseract-data-eng")
 
 
 def preserve_failure_logs(work):
     """Keep diagnostic logs outside the installation before removing its disk."""
     if sys.platform == 'darwin':
         root = Path.home() / 'Library/Logs/Neo98'
+    elif sys.platform == 'win32':
+        root = Path(os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData/Local') / 'Neo98/Logs'
     else:
         root = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state') / 'neo98/logs'
     logs = [work / name for name in ('qemu.log', 'serial.log') if (work / name).is_file()]
@@ -1114,6 +1185,7 @@ def main(argv=None):
     if args.user:
         os.environ["PATH"] = os.pathsep.join([*TOOL_DIRECTORIES, "/usr/bin", "/bin", "/usr/sbin", "/sbin"])
     use_toolkit()
+    use_windows_qemu()
     if args.check_tools:
         missing = [name for name in TOOLS if not shutil.which(name)]
         print("missing: " + " ".join(missing) if missing else "tools: ok")

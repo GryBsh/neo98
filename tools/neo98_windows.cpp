@@ -1,0 +1,845 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// The window host of Windows (docs/WINDOWS-HOST.md): one SDL window that
+// shows the guest's screen, with the keyboard, the mouse and the sound of the
+// PC. The machine around it is the one of the Linux hosts
+// (tools/linux_session.h); what the Linux window host has beyond that (GTK
+// menus, the seamless view, saved states, Kodi) has no counterpart here yet.
+// The host adapter reaches the runtime's host service methods, as
+// tools/neo98_linux.cpp does.
+#define SDL_MAIN_HANDLED
+#define private public
+#include "../src/x86_app.h"
+#undef private
+#include "../src/usb_keys.h"
+#include "../src/host_clipboard.h"
+#include "host_audio.h"
+#include "host_gpu.h"
+#include "host_mouse_buttons.h"
+#include "host_scroll_linux.h"
+#include "guest_screen_scale.h"
+#include "linux_session.h"
+#include "host_windows/window_shell.h"
+#include <algorithm>
+#include <map>
+#include <spawn.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <thread>
+namespace
+{
+volatile sig_atomic_t interrupted = 0;
+void Signal(int) { interrupted = 1; }
+struct SessionEnd
+{
+    bool requested = false;
+    unsigned flags = 0, code = 0;
+};
+void EndSession(void *context, X86::Application &, unsigned flags, unsigned code)
+{
+    auto &end = *static_cast<SessionEnd *>(context);
+    end.requested = true; end.flags = flags; end.code = code;
+}
+// The guest holds the mouse, as on the other hosts: a program that puts the
+// pointer back after every movement (four SetCursorPos within a second, the
+// last of them not three seconds ago), DirectInput's exclusive mouse, or a
+// pointer clip smaller than the screen. Ctrl+Alt lets it go; a press in the
+// window takes it back.
+struct MouseHold
+{
+    std::chrono::steady_clock::time_point warps[4]{};
+    unsigned next = 0;
+    bool released = false;
+};
+MouseHold mouse_hold;
+int last_mouse_x = -1, last_mouse_y = -1;
+bool MouseRecentres()
+{
+    if (mouse_hold.next < 4) return false;
+    const auto oldest = mouse_hold.warps[mouse_hold.next & 3], newest = mouse_hold.warps[(mouse_hold.next + 3) & 3];
+    return newest - oldest < std::chrono::seconds(1) && std::chrono::steady_clock::now() - newest < std::chrono::seconds(3);
+}
+bool MouseHeld()
+{
+    if (X86::Application::DinputMouseExclusive()) return true;
+    if (User::PointerClipActive())
+    {
+        Gdi::RECT clip{};
+        int sw = 0, sh = 0, depth = 0;
+        User::ScreenMode(sw, sh, depth);
+        if (User::PointerClip(&clip) && (clip.right - clip.left < sw || clip.bottom - clip.top < sh)) return true;
+    }
+    return MouseRecentres();
+}
+// The guest path of a file of the PC that lies in a mounted folder; empty
+// for one outside of them. Names of the PC's file system compare without
+// regard to case.
+std::string GuestPath(const std::string &path, const std::map<char, std::string> &roots)
+{
+    char real[PATH_MAX];
+    if (!realpath(path.c_str(), real)) return {};
+    const std::string absolute = real;
+    for (const auto &drive : roots)
+    {
+        char root[PATH_MAX];
+        if (!realpath(drive.second.c_str(), root)) continue;
+        std::string folder = root;
+        while (!folder.empty() && folder.back() == '/') folder.pop_back();
+        if (absolute.size() <= folder.size() + 1 || absolute[folder.size()] != '/' ||
+            strncasecmp(absolute.c_str(), folder.c_str(), folder.size())) continue;
+        std::string guest(1, drive.first);
+        guest += ":\\";
+        guest += HostVolume::ToGuest(absolute.substr(folder.size() + 1));
+        std::replace(guest.begin(), guest.end(), '/', '\\');
+        return guest;
+    }
+    return {};
+}
+// Whether the guest has this file.
+bool GuestFile(const std::string &path)
+{
+    if (!SystemTreeHost::GuestPath(path.c_str())) return false;
+    Files::Session session(Files::System());
+    unsigned handle = 0, status = 0;
+    if (session.Open(path.c_str(), 1, 1, 3, 0, handle, status)) return false;
+    session.Close(handle);
+    return true;
+}
+bool IsDirectory(const std::string &path)
+{
+    struct stat info;
+    return !stat(path.c_str(), &info) && S_ISDIR(info.st_mode);
+}
+// The clipboard of Windows and the one of the guest (src/host_clipboard.h):
+// text and pictures go both ways. What the PC holds is offered to the guest
+// and read when a program there asks for it; what a program of the guest
+// copied goes to the PC at once.
+struct ClipboardBridge
+{
+    X86::HostClipboard::Provider provider{};
+    unsigned sequence = 0, generation = 0;
+    static bool Text(void *, uint16_t **units, unsigned *count)
+    {
+        std::u16string text;
+        if (!WindowShell::ClipboardText(text)) return false;
+        *count = unsigned(text.size());
+        *units = static_cast<uint16_t *>(malloc((text.size() + 1) * 2));
+        if (!*units) return false;
+        memcpy(*units, text.data(), text.size() * 2);
+        (*units)[text.size()] = 0;
+        return true;
+    }
+    static bool Files(void *, char **, unsigned *) { return false; }
+    static bool Image(void *, unsigned char **dib, unsigned *bytes)
+    {
+        std::vector<unsigned char> data;
+        if (!WindowShell::ClipboardImage(data)) return false;
+        *bytes = unsigned(data.size());
+        *dib = static_cast<unsigned char *>(malloc(data.size()));
+        if (!*dib) return false;
+        memcpy(*dib, data.data(), data.size());
+        return true;
+    }
+    ClipboardBridge()
+    {
+        provider = {this, Text, Files, Image};
+        X86::HostClipboard::SetProvider(&provider);
+        generation = X86::HostClipboard::Guest().generation;
+    }
+    ~ClipboardBridge() { X86::HostClipboard::SetProvider(nullptr); }
+    void Pump()
+    {
+        const auto &content = X86::HostClipboard::Guest();
+        if (content.generation != generation)
+        {
+            generation = content.generation;
+            if (content.text || content.image)
+            {
+                WindowShell::SetClipboard(reinterpret_cast<const char16_t *>(content.text), content.text_units,
+                                          content.image, content.image_bytes);
+                // Its own change is not an offer of the PC.
+                sequence = WindowShell::ClipboardSequence();
+                return;
+            }
+        }
+        if (const unsigned now = WindowShell::ClipboardSequence(); now != sequence)
+        {
+            sequence = now;
+            X86::HostClipboard::Offer(WindowShell::ClipboardKinds());
+        }
+    }
+};
+struct Sdl
+{
+    bool started = false;
+    ~Sdl() { if (started) SDL_Quit(); }
+};
+// The program again with other arguments, for the restart of Windows. There
+// is no exec that keeps the process: the next machine is a child, and this
+// process ends with what it returns.
+int StartAgain(const std::vector<std::string> &arguments)
+{
+    std::vector<std::string> copy = arguments;
+    std::vector<char *> again;
+    for (auto &argument : copy) again.push_back(argument.data());
+    again.push_back(nullptr);
+    pid_t child = 0;
+    if (const int error = posix_spawn(&child, again[0], nullptr, nullptr, again.data(), nullptr))
+    {
+        fprintf(stderr, "Restart failed: %s\n", strerror(error));
+        return 1;
+    }
+    int status = 0;
+    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}
+}
+
+int main(int argc, char **argv)
+{
+    WindowShell::Console();
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    LinuxHost::Options options;
+    if (!LinuxHost::Parse(argc, argv, options)) { LinuxHost::Help(true); return 2; }
+    if (options.help) { LinuxHost::Help(true); return 0; }
+    if (!options.state_save.empty() || !options.state_load.empty() || !options.load_state.empty() || !options.game_machine.empty())
+    { fprintf(stderr, "Saved states and game machines are not available on Windows yet.\n"); return 2; }
+    // A file of the PC to open is named in full and with '/': a machine that
+    // is already running takes it over, and tells it by that from a path of
+    // Windows 98.
+    if (!options.open_host.empty() && options.program_action.empty())
+    {
+        char real[PATH_MAX];
+        if (!realpath(options.open_host.c_str(), real)) { fprintf(stderr, "Could not find %s\n", options.open_host.c_str()); return 2; }
+        options.open_host = real;
+    }
+    if (options.seamless) fprintf(stderr, "NEO98 HOST the seamless view is not available on Windows yet\n");
+    signal(SIGINT, Signal); signal(SIGTERM, Signal);
+    SDL_SetMainReady();
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+    SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
+    SDL_SetHint(SDL_HINT_WINDOWS_NO_CLOSE_ON_ALT_F4, "1");
+    SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
+    Sdl sdl;
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) { fprintf(stderr, "SDL: %s\n", SDL_GetError()); return 1; }
+    sdl.started = true;
+    // Without a desktop size of the host's, the size that fills the screen
+    // in full screen is a mode of the display like any other, there before
+    // the first program reads the registry's mode.
+    if (!options.desktop_width)
+    {
+        SDL_Rect full{};
+        if (!SDL_GetDisplayBounds(0, &full)) X86::Application::OfferHostScreen(full.w, full.h);
+    }
+    // The start in MS-DOS mode after Windows ended for it, as on Linux.
+    if (const char *program = getenv("NEO98_DOS_MODE"); program && *program)
+    {
+        options.exe = program;
+        const char *line = getenv("NEO98_DOS_MODE_COMMAND");
+        options.command = line ? line : "";
+        unsetenv("NEO98_DOS_MODE"); unsetenv("NEO98_DOS_MODE_COMMAND");
+        X86::Application::SetDosModeBoot(true);
+        printf("NEO98 HOST MS-DOS mode: %s\n", options.exe.c_str());
+    }
+    static LinuxHost::Session session(argc, argv, options);
+    struct SessionCleanup { ~SessionCleanup() { session.Stop(); } } session_cleanup;
+    static SessionEnd session_end;
+    X86::Application::SetSessionEndHook(&session_end, EndSession);
+    static HostAudio::Device audio;
+    audio.Install();
+    X86::Application::SetGpuBackend(HostGpu::Install());
+    const auto mounted = HostVolume::Scan(argc, argv);
+    if (mounted.drive_c) printf("NEO98 HOST drive C: %s\n", mounted.drive_c);
+    if (!session.Start(true)) return session.forwarded ? 0 : 1;
+    const bool windows_start = options.command.empty() && !strcasecmp(options.exe.c_str(), "C:\\WINDOWS\\EXPLORER.EXE");
+    if (windows_start && !X86::Application::DosModeBoot()) session.app->PlayStartupSound();
+
+    int width = 0, height = 0;
+    User::PixelsSize(width, height);
+    unsigned scale = options.scale;
+    // The window is drawn in the pixels of its monitor (the manifest,
+    // tools/host_windows/neo98.manifest): without --scale it is as large as
+    // Windows shows everything else there.
+    bool scale_named = false;
+    for (int i = 1; i < argc; ++i) scale_named |= !strcmp(argv[i], "--scale");
+    if (float dpi = 0; !scale_named && !SDL_GetDisplayDPI(0, nullptr, &dpi, nullptr) && dpi > 0)
+        scale = unsigned(std::clamp(int(std::lround(dpi / 96)), 1, 4));
+    bool fullscreen = options.fullscreen;
+    // The window for a canvas: as many points per pixel as the scale says,
+    // fewer where the screen is smaller.
+    const auto window_size = [&](int canvas_width, int canvas_height, int &window_width, int &window_height) {
+        SDL_Rect usable{};
+        if (SDL_GetDisplayUsableBounds(0, &usable)) usable = {};
+        GuestScreenScale::WindowForCanvas(canvas_width, canvas_height, int(scale), usable.w ? usable.w - 16 : 0,
+                                          usable.h ? usable.h - 80 : 0, window_width, window_height);
+    };
+    int window_width = 0, window_height = 0;
+    window_size(width, height, window_width, window_height);
+    std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> window(
+        SDL_CreateWindow("Neo98", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, window_width, window_height,
+                         SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | (fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0)),
+        SDL_DestroyWindow);
+    if (!window) { fprintf(stderr, "SDL window: %s\n", SDL_GetError()); return 1; }
+    std::unique_ptr<SDL_Renderer, decltype(&SDL_DestroyRenderer)> renderer(
+        SDL_CreateRenderer(window.get(), -1, SDL_RENDERER_ACCELERATED), SDL_DestroyRenderer);
+    if (!renderer) renderer.reset(SDL_CreateRenderer(window.get(), -1, SDL_RENDERER_SOFTWARE));
+    if (!renderer) { fprintf(stderr, "SDL renderer: %s\n", SDL_GetError()); return 1; }
+    SDL_RenderSetLogicalSize(renderer.get(), width, height);
+    std::unique_ptr<SDL_Texture, decltype(&SDL_DestroyTexture)> texture(nullptr, SDL_DestroyTexture);
+    int texture_width = 0, texture_height = 0;
+    // The menu bar takes its height from the window's inside: the guest's
+    // screen gets it back.
+    if (WindowShell::Attach(window.get()))
+    {
+        WindowShell::ShowMenu(!fullscreen);
+        SDL_PumpEvents();
+        if (!fullscreen) SDL_SetWindowSize(window.get(), window_width, window_height);
+    }
+
+    // SetCursorPos of the guest moves the pointer of the PC.
+    X86::Application::SetHostCursorProvider(renderer.get(), [](void *context, int x, int y) {
+        auto *renderer = static_cast<SDL_Renderer *>(context);
+        int guest_width = 0, guest_height = 0, depth = 0, canvas_width = 0, canvas_height = 0;
+        User::ScreenMode(guest_width, guest_height, depth);
+        User::PixelsSize(canvas_width, canvas_height);
+        GuestScreenScale::GuestToCanvas(x, y, guest_width, guest_height, canvas_width, canvas_height);
+        mouse_hold.warps[mouse_hold.next++ & 3] = std::chrono::steady_clock::now();
+        if (mouse_hold.released) return;
+        if (last_mouse_x == x && last_mouse_y == y) return;
+        last_mouse_x = x; last_mouse_y = y;
+        int window_x = 0, window_y = 0;
+        SDL_RenderLogicalToWindow(renderer, float(x), float(y), &window_x, &window_y);
+        auto *window = SDL_RenderGetWindow(renderer);
+        if (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) SDL_WarpMouseInWindow(window, window_x, window_y);
+    });
+    struct CursorProvider { ~CursorProvider() { X86::Application::SetHostCursorProvider(nullptr, nullptr); } } cursor_provider;
+    // A person sits in front of this host: an unhandled exception shows the
+    // error box of Win98 and ends only its process, and leaves a report.
+    X86::Application::SetFaultBox(true);
+    X86::Application::SetCrashHook(&session, [](void *context, X86::Application &process, const char *reason) {
+        static_cast<LinuxHost::Session *>(context)->Report(reason, process);
+    });
+    ClipboardBridge clipboard;
+    User::ShowPointer(true);
+    const unsigned language = HostKeymap::Language();
+    LinuxScroll::Wheel host_wheel;
+    struct HeldKey { unsigned vk, scan; bool extended; };
+    std::map<int, HeldKey> held_keys;
+    unsigned buttons = 0;
+    const auto release_input = [&] {
+        for (const auto &key : held_keys) session.app->RawKey(key.second.vk, 0, false, key.second.scan, key.second.extended);
+        held_keys.clear();
+        session.app->KeyboardModifiers(0);
+        session.app->MouseButtons(session.app->mouse_x, session.app->mouse_y, 0);
+        buttons = 0;
+    };
+    const auto deliver_motion = [&](int canvas_x, int canvas_y, int distance_x, int distance_y) {
+        const Gdi::POINT motion{distance_x, distance_y};
+        int guest_width = 0, guest_height = 0, depth = 0;
+        User::ScreenMode(guest_width, guest_height, depth);
+        int gx = canvas_x, gy = canvas_y, mx = 0, my = 0;
+        if (MouseRecentres() || X86::Application::DinputMouseExclusive())
+        {
+            // The guest owns the motion here: the pointer moves by the
+            // hand's distance accelerated as Windows 98 does.
+            Gdi::POINT at{};
+            User::CursorPosition(&at);
+            int dx = motion.x, dy = motion.y;
+            User::AccelerateMouse(dx, dy);
+            mx = at.x + dx; my = at.y + dy;
+            User::ConfinePointer(mx, my);
+            gx = mx; gy = my;
+            GuestScreenScale::GuestToCanvas(gx, gy, guest_width, guest_height, width, height);
+        }
+        else
+        {
+            mx = gx; my = gy;
+            GuestScreenScale::CanvasToGuest(mx, my, guest_width, guest_height, width, height);
+        }
+        last_mouse_x = gx; last_mouse_y = gy;
+        session.app->MouseButtons(mx, my, buttons, &motion);
+    };
+    const auto set_fullscreen = [&](bool value) {
+        fullscreen = value;
+        SDL_SetWindowFullscreen(window.get(), value ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+        WindowShell::ShowMenu(!value);
+        printf("NEO98 HOST view scale=%u fullscreen=%d\n", scale, value ? 1 : 0);
+    };
+    const auto set_scale = [&](unsigned value) {
+        scale = value;
+        if (fullscreen) return;
+        int w = 0, h = 0;
+        window_size(width, height, w, h);
+        SDL_SetWindowSize(window.get(), w, h);
+    };
+
+    const bool input_trace = getenv("NEO98_HOST_INPUT_TRACE") != nullptr;
+    const auto start = std::chrono::steady_clock::now();
+    auto last_present = start - std::chrono::seconds(1);
+    auto menu_previous = start;
+    unsigned long long last_console_hash = 0, last_frame = User::FrameSerial();
+    const unsigned char *last_console = nullptr;
+    bool running = true, expired = false, reboot = false, exitwindows_reboot = false, dos_mode_next = false;
+    bool texture_dirty = true, paused = false, online = !options.offline;
+    WindowShell::State shell_state;
+    // The folders behind the drives, and what the menu mounted since the start.
+    std::unique_ptr<HostCdImage::Image> cd;
+    std::vector<std::unique_ptr<HostVolume::Drive>> added_drives;
+    std::string added_drive_d;
+    std::map<char, std::string> changed_cdroms;
+    std::map<char, std::string> roots{{'C', mounted.drive_c ? mounted.drive_c : HostVolume::DefaultDriveC()}};
+    for (unsigned i = 0; i < mounted.count; ++i)
+        if (const auto &drive = mounted.extra[i]; drive.directory)
+        {
+            roots[drive.letter] = drive.directory;
+            if (drive.letter == 'D' && !drive.cdrom) shell_state.drive_d = drive.directory;
+            if (drive.cdrom) { shell_state.cdrom = drive.directory; shell_state.cdrom_letter = drive.letter; }
+        }
+    // A file of the PC as the guest names it: in a mounted folder, or else
+    // its own folder becomes the next free drive.
+    const auto map_host_file = [&](const std::string &path, std::string &guest) {
+        guest = GuestPath(path, roots);
+        if (!guest.empty()) return true;
+        char real[PATH_MAX];
+        if (!realpath(path.c_str(), real)) return false;
+        std::string parent = real;
+        const auto slash = parent.rfind('/');
+        if (slash == std::string::npos) return false;
+        parent.erase(slash < 3 ? slash + 1 : slash);
+        for (char letter = 'F'; letter <= 'Z'; ++letter)
+            if (!Volume::Mounted(letter))
+            {
+                auto drive = std::make_unique<HostVolume::Drive>();
+                if (!drive->Open(parent.c_str(), true, "HOST")) return false;
+                Volume::Mount(letter, drive.get(), Volume::Fixed, true);
+                roots[letter] = parent;
+                added_drives.push_back(std::move(drive));
+                session.app->ChangeMedium(letter);
+                guest = GuestPath(path, roots);
+                return !guest.empty();
+            }
+        return false;
+    };
+    auto next_handoff = start;
+    if (!options.open_host.empty() && options.program_action.empty())
+        WindowShell::Post({WindowShell::Action::Open, 0, options.open_host});
+    while (running && !interrupted && !session.Finished())
+    {
+        SDL_Event event;
+        while (SDL_PollEvent(&event))
+        {
+            // NEO98_HOST_INPUT_TRACE=1 prints what SDL reports of the keyboard,
+            // the mouse buttons and the focus.
+            if (input_trace)
+            {
+                if (event.type == SDL_KEYDOWN || event.type == SDL_KEYUP)
+                    printf("NEO98 HOST INPUT key %s scancode=%d mods=%04x\n", event.type == SDL_KEYDOWN ? "down" : "up",
+                           int(event.key.keysym.scancode), unsigned(event.key.keysym.mod));
+                else if (event.type == SDL_MOUSEBUTTONDOWN || event.type == SDL_MOUSEBUTTONUP)
+                    printf("NEO98 HOST INPUT button %d %s at %d,%d\n", int(event.button.button),
+                           event.type == SDL_MOUSEBUTTONDOWN ? "down" : "up", event.button.x, event.button.y);
+                else if (event.type == SDL_WINDOWEVENT && (event.window.event == SDL_WINDOWEVENT_FOCUS_GAINED ||
+                                                           event.window.event == SDL_WINDOWEVENT_FOCUS_LOST))
+                    printf("NEO98 HOST INPUT focus %s\n", event.window.event == SDL_WINDOWEVENT_FOCUS_GAINED ? "gained" : "lost");
+            }
+            if (event.type == SDL_QUIT) running = false;
+            else if (event.type == SDL_WINDOWEVENT && event.window.event == SDL_WINDOWEVENT_FOCUS_LOST)
+            {
+                release_input();
+                X86::Application::HostActivation(false);
+            }
+            else if (event.type == SDL_WINDOWEVENT && event.window.event == SDL_WINDOWEVENT_FOCUS_GAINED)
+                X86::Application::HostActivation(true);
+            else if (event.type == SDL_WINDOWEVENT && (event.window.event == SDL_WINDOWEVENT_EXPOSED ||
+                                                       event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED))
+                texture_dirty = true;
+            else if (event.type == SDL_KEYDOWN && event.key.keysym.sym == SDLK_F11 && !event.key.repeat)
+                set_fullscreen(!fullscreen);
+            else if (event.type == SDL_KEYDOWN || event.type == SDL_KEYUP)
+            {
+                const auto mods = event.key.keysym.mod;
+                // Ctrl+Alt lets a held mouse go.
+                if (event.type == SDL_KEYDOWN && (mods & KMOD_CTRL) && (mods & KMOD_ALT) && !mouse_hold.released && MouseHeld() &&
+                    (event.key.keysym.scancode == SDL_SCANCODE_LALT || event.key.keysym.scancode == SDL_SCANCODE_LCTRL))
+                {
+                    mouse_hold.released = true;
+                    printf("NEO98 HOST mouse released (Ctrl+Alt)\n");
+                }
+                unsigned usb = (mods & KMOD_LCTRL ? 1 : 0) | (mods & KMOD_LSHIFT ? 2 : 0) |
+                               (mods & KMOD_LALT ? 4 : 0) | (mods & KMOD_LGUI ? 8 : 0) |
+                               (mods & KMOD_RCTRL ? 16 : 0) | (mods & KMOD_RSHIFT ? 32 : 0) |
+                               (mods & KMOD_RALT ? 64 : 0) | (mods & KMOD_RGUI ? 128 : 0);
+                if (language != 0x409 && (mods & KMOD_RALT)) usb |= 1;
+                if (paused) continue;
+                session.app->KeyboardModifiers(usb);
+                const auto key = UsbKeys::Map(event.key.keysym.scancode, language, mods & KMOD_NUM);
+                if (key.vk)
+                {
+                    if (event.type == SDL_KEYDOWN) held_keys[event.key.keysym.scancode] = {key.vk, key.scan, key.extended};
+                    else held_keys.erase(event.key.keysym.scancode);
+                    session.app->RawKey(key.vk, 0, event.type == SDL_KEYDOWN, key.scan, key.extended);
+                }
+            }
+            else if (event.type == SDL_MOUSEMOTION && !paused && !mouse_hold.released)
+            {
+                // SDL gives the distance in canvas pixels; the hand's is in
+                // points of the window.
+                float scale_x = 1, scale_y = 1;
+                SDL_RenderGetScale(renderer.get(), &scale_x, &scale_y);
+                deliver_motion(event.motion.x, event.motion.y, int(std::lround(event.motion.xrel * scale_x)),
+                               int(std::lround(event.motion.yrel * scale_y)));
+            }
+            else if ((event.type == SDL_MOUSEBUTTONDOWN || event.type == SDL_MOUSEBUTTONUP) && !paused)
+            {
+                if (mouse_hold.released)
+                {
+                    if (event.type != SDL_MOUSEBUTTONDOWN) continue;
+                    mouse_hold.released = false;
+                    printf("NEO98 HOST mouse captured (press)\n");
+                }
+                buttons = HostMouseButtons::Apply(buttons, event.button.button, event.type == SDL_MOUSEBUTTONDOWN);
+                int x = event.button.x, y = event.button.y;
+                int guest_width = 0, guest_height = 0, depth = 0;
+                User::ScreenMode(guest_width, guest_height, depth);
+                GuestScreenScale::CanvasToGuest(x, y, guest_width, guest_height, width, height);
+                // For a program that recentres or DirectInput's exclusive
+                // mouse the press is where the guest's pointer stands.
+                if (MouseRecentres() || X86::Application::DinputMouseExclusive())
+                {
+                    Gdi::POINT at{};
+                    User::CursorPosition(&at);
+                    x = at.x; y = at.y;
+                }
+                int gx = x, gy = y;
+                GuestScreenScale::GuestToCanvas(gx, gy, guest_width, guest_height, width, height);
+                last_mouse_x = gx; last_mouse_y = gy;
+                const Gdi::POINT motion{};
+                session.app->MouseButtons(x, y, buttons, &motion);
+                // The buttons stay this window's while one is down, also
+                // outside of it.
+                SDL_CaptureMouse(buttons ? SDL_TRUE : SDL_FALSE);
+            }
+            else if (event.type == SDL_MOUSEWHEEL && !paused)
+            {
+                const double sign = event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -1 : 1;
+                const auto step = host_wheel.Convert(sign * event.wheel.preciseY, sign * event.wheel.preciseX,
+                    User::CaptureOperation(0), User::GetForegroundWindow(), double(scale), SDL_GetTicks64());
+                if (step.kind == HostWheelStep::Notches) session.app->MouseWheel(step.steps);
+                else if (step.kind == HostWheelStep::Scroll) session.app->MouseScroll(step.out.y, step.out.x, step.out.flags);
+            }
+            else if (event.type == SDL_DROPFILE)
+            {
+                WindowShell::Post({WindowShell::Action::Open, 0, event.drop.file});
+                SDL_free(event.drop.file);
+            }
+        }
+        // NEO98_HOST_MENU="seconds:item;..." runs items of the menu as the
+        // other hosts take them: each step waits its seconds after the
+        // previous one.
+        if (const char *script = getenv("NEO98_HOST_MENU"); script && *script)
+        {
+            const std::string text = script;
+            const auto end = text.find(';');
+            const std::string step = text.substr(0, end), rest = end == std::string::npos ? "" : text.substr(end + 1);
+            const auto colon = step.find(':');
+            const long seconds = colon == std::string::npos ? 0 : strtol(step.c_str(), nullptr, 10);
+            if (std::chrono::steady_clock::now() - menu_previous >= std::chrono::seconds(seconds))
+            {
+                menu_previous = std::chrono::steady_clock::now();
+                setenv("NEO98_HOST_MENU", rest.c_str(), 1);
+                const std::string command = colon == std::string::npos ? step : step.substr(colon + 1);
+                const auto split = command.find('=');
+                WindowShell::Perform(command.substr(0, split).c_str(),
+                                     split == std::string::npos ? nullptr : command.substr(split + 1).c_str());
+            }
+        }
+        // What a second start on this drive C: handed over (tools/host_single.h).
+        if (std::chrono::steady_clock::now() >= next_handoff)
+        {
+            next_handoff = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+            std::vector<std::string> handed;
+            HostSingle::Take(handed);
+            for (const auto &line : handed)
+            {
+                SDL_RestoreWindow(window.get());
+                SDL_RaiseWindow(window.get());
+                // --exe hands a path of Windows 98 over ("C:\\..."), --open-host
+                // a file of the PC ("C:/...").
+                if (line.compare(0, 5, "open ") == 0)
+                {
+                    const std::string path = line.substr(5);
+                    const bool guest = path.size() > 2 && path[2] == '\\' && GuestFile(path);
+                    WindowShell::Post({WindowShell::Action::Open, guest ? 1 : 0, path});
+                }
+            }
+        }
+        // What the menu bar of the window asked for.
+        WindowShell::Request request;
+        while (WindowShell::Next(request))
+        {
+            using Action = WindowShell::Action;
+            if (request.action == Action::Quit) running = false;
+            else if (request.action == Action::Reboot) { reboot = true; running = false; }
+            else if (request.action == Action::Open)
+            {
+                const auto dot = request.path.rfind('.');
+                const std::string extension = dot == std::string::npos ? "" : request.path.substr(dot);
+                if (!strcasecmp(extension.c_str(), ".iso") || !strcasecmp(extension.c_str(), ".cue"))
+                { WindowShell::Post({Action::InsertCdrom, 0, request.path}); continue; }
+                // value 1: a path of the guest (a second start handed it
+                // over). Every other path is a file of the PC.
+                std::string guest = request.value ? request.path : std::string();
+                if (guest.empty()) map_host_file(request.path, guest);
+                if (!guest.empty())
+                {
+                    printf("NEO98 HOST open %s\n", guest.c_str());
+                    X86::Application::HostActivation(true);
+                    X86::Application::RequestOpen(guest.c_str());
+                }
+                else WindowShell::Notice("Open program", "Could not open the file.");
+            }
+            else if (request.action == Action::ChooseDriveD)
+            {
+                auto drive = std::make_unique<HostVolume::Drive>();
+                if (drive->Open(request.path.c_str(), true, "HOST"))
+                {
+                    CdAudio::Stop('D');
+                    CdAudio::Insert('D', nullptr);
+                    Volume::Mount('D', drive.get(), Volume::Fixed, true);
+                    added_drives.push_back(std::move(drive));
+                    roots['D'] = request.path;
+                    shell_state.drive_d = added_drive_d = request.path;
+                    if (shell_state.cdrom_letter == 'D')
+                    {
+                        shell_state.cdrom.clear(); shell_state.cdrom_letter = 0;
+                        changed_cdroms['D'].clear();
+                    }
+                    session.app->ChangeMedium('D');
+                    printf("NEO98 HOST drive D: fixed %s\n", request.path.c_str());
+                }
+                else WindowShell::Notice("Drive D:", "Could not mount the folder.");
+            }
+            else if (request.action == Action::InsertCdrom)
+            {
+                const char letter = shell_state.cdrom_letter ? shell_state.cdrom_letter : 'E';
+                if (Volume::Mounted(letter) && !shell_state.cdrom_letter)
+                { WindowShell::Notice("CD-ROM", "Drive E: is already in use."); continue; }
+                std::string error;
+                auto image = std::make_unique<HostCdImage::Image>();
+                auto folder = std::make_unique<HostVolume::Drive>();
+                if (IsDirectory(request.path) && folder->Open(request.path.c_str(), false, "CDROM"))
+                {
+                    CdAudio::Stop(letter);
+                    CdAudio::Insert(letter, nullptr);
+                    Volume::Mount(letter, folder.get(), Volume::Cdrom, false);
+                    cd.reset();
+                    added_drives.push_back(std::move(folder));
+                    roots[letter] = request.path;
+                }
+                else if (image->Open(request.path.c_str(), error))
+                {
+                    CdAudio::Stop(letter);
+                    CdAudio::Insert(letter, nullptr);
+                    Volume::Mount(letter, nullptr, Volume::Cdrom, false);
+                    cd = std::move(image);
+                    Volume::Mount(letter, cd.get(), Volume::Cdrom, false);
+                    CdAudio::Insert(letter, cd.get());
+                    roots.erase(letter);
+                }
+                else { WindowShell::Notice("CD-ROM", error.empty() ? "Could not open the image." : error.c_str()); continue; }
+                shell_state.cdrom = request.path; shell_state.cdrom_letter = letter;
+                changed_cdroms[letter] = request.path;
+                session.app->ChangeMedium(letter);
+                printf("NEO98 HOST drive %c: cdrom %s\n", letter, request.path.c_str());
+            }
+            else if (request.action == Action::EjectCdrom && shell_state.cdrom_letter)
+            {
+                const char letter = shell_state.cdrom_letter;
+                CdAudio::Stop(letter);
+                CdAudio::Insert(letter, nullptr);
+                Volume::Mount(letter, nullptr, Volume::Cdrom, false);
+                session.app->ChangeMedium(letter);
+                cd.reset();
+                roots.erase(letter);
+                changed_cdroms[letter].clear();
+                shell_state.cdrom.clear(); shell_state.cdrom_letter = 0;
+            }
+            else if (request.action == Action::Report)
+            {
+                session.Report("menu");
+                printf("NEO98 HOST crash report written to %s\n", options.reports.c_str());
+            }
+            else if (request.action == Action::CtrlAltDelete)
+            {
+                session.app->KeyboardModifiers(5);
+                session.app->RawKey(0x2e, 0, true, 0x53, true); session.app->RawKey(0x2e, 0, false, 0x53, true);
+                session.app->KeyboardModifiers(0);
+            }
+            else if (request.action == Action::Pause)
+            {
+                paused = !paused;
+                if (paused) release_input();
+                X86::Application::HostActivation(!paused);
+                texture_dirty = true;
+            }
+            else if (request.action == Action::Fullscreen) set_fullscreen(!fullscreen);
+            else if (request.action == Action::Scale) set_scale(unsigned(request.value));
+            else if (request.action == Action::Network)
+            {
+                online = !online;
+                session.network.SetOnline(online);
+                printf("NEO98 HOST network %s\n", online ? "online" : "offline");
+            }
+            else if (request.action == Action::Edit)
+            {
+                X86::Application::HostActivation(true);
+                session.app->Key(unsigned(request.value), 0, false, true);
+                session.app->KeyUp(unsigned(request.value));
+            }
+            else if (request.action == Action::StartMenu)
+            {
+                // A press on the Start button, as the other hosts do it.
+                X86::Application::HostActivation(true);
+                Gdi::RECT bar = {};
+                if (const unsigned tray = User::FindWindow("Shell_TrayWnd", nullptr); tray && User::GetWindowRect(tray, &bar))
+                {
+                    session.app->MouseButtons(std::max(0, bar.left) + 20, std::max(0, bar.top) + 14, 1);
+                    session.app->MouseButtons(std::max(0, bar.left) + 20, std::max(0, bar.top) + 14, 0);
+                }
+            }
+        }
+        shell_state.scale = scale; shell_state.fullscreen = fullscreen; shell_state.paused = paused; shell_state.online = online;
+        WindowShell::Update(shell_state);
+
+        if (!paused) session.app->Pump(8);
+        // The machine goes when ExitWindowsEx has run to its end (the hook),
+        // or when the shell ended on WM_ENDSESSION of an ExitWindowsEx another
+        // process runs.
+        unsigned end_flags = 0, end_code = 0;
+        if (session_end.requested || (session.app->Status() == X86::Application::Exited &&
+                                      X86::Application::SessionCommitted(end_flags, end_code)))
+        {
+            if (session_end.requested) { end_flags = session_end.flags; end_code = session_end.code; }
+            printf("NEO98 HOST exitwindows flags=%08x code=%u\n", end_flags, end_code);
+            reboot = !(end_flags & 9) || (end_flags & 2);
+            dos_mode_next = end_code == X86::Application::SessionExitToDos;
+            exitwindows_reboot = reboot;
+            running = false;
+        }
+
+        clipboard.Pump();
+        // The pointer of the PC makes way for the guest's over its screen.
+        const bool mouse_in_guest = SDL_GetMouseFocus() == window.get();
+        SDL_ShowCursor(mouse_in_guest && !last_console && !mouse_hold.released && !paused ? SDL_DISABLE : SDL_ENABLE);
+        User::ShowPointer(mouse_in_guest && !last_console);
+
+        texture_dirty |= User::Render();
+        User::PixelsSize(width, height);
+        texture_dirty |= last_frame != User::FrameSerial();
+        last_frame = User::FrameSerial();
+        const unsigned char *pixels = reinterpret_cast<const unsigned char *>(session.app->ConsolePixels());
+        texture_dirty |= pixels != last_console || (pixels && last_console_hash != session.app->ConsoleFrameHash());
+        last_console_hash = session.app->ConsoleFrameHash();
+        last_console = pixels;
+        if (pixels) { if (!User::DisplayPower()) { width = 800; height = 600; } }
+        else pixels = User::Pixels();
+        if (width != texture_width || height != texture_height)
+        {
+            // The desktop has another size: the window follows it.
+            texture.reset(SDL_CreateTexture(renderer.get(), SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, width, height));
+            if (!texture) { fprintf(stderr, "SDL texture: %s\n", SDL_GetError()); return 1; }
+            SDL_RenderSetLogicalSize(renderer.get(), width, height);
+            if (texture_width && !fullscreen)
+            {
+                int w = 0, h = 0;
+                window_size(width, height, w, h);
+                SDL_SetWindowSize(window.get(), w, h);
+            }
+            texture_width = width; texture_height = height;
+            texture_dirty = true;
+            printf("NEO98 HOST screen %dx%d\n", width, height);
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (texture_dirty && pixels && now - last_present >= std::chrono::milliseconds(16))
+        {
+            SDL_UpdateTexture(texture.get(), nullptr, pixels, width * 4);
+            if (paused) SDL_SetTextureColorMod(texture.get(), 102, 102, 102);
+            else SDL_SetTextureColorMod(texture.get(), 255, 255, 255);
+            SDL_SetRenderDrawColor(renderer.get(), 0, 0, 0, 255);
+            SDL_RenderClear(renderer.get());
+            SDL_RenderCopy(renderer.get(), texture.get(), nullptr, nullptr);
+            SDL_RenderPresent(renderer.get());
+            last_present = now;
+            texture_dirty = false;
+        }
+        if (options.seconds && now - start >= std::chrono::seconds(options.seconds)) { expired = true; break; }
+        // Yield when the guest waits. Sleeping after every pump adds several
+        // milliseconds to each frame of a busy game.
+        if (paused || !session.app->SystemRunnable()) SDL_Delay(1);
+    }
+    if (expired || !options.quiet) session.Describe();
+    if (session.app->Status() == X86::Application::Exited || session.app->Status() == X86::Application::Failed)
+        printf("NEO98 HOST %s code=%u calls=%u error=%s\n",
+               session.app->Status() == X86::Application::Exited ? "exited" : "failed", session.app->ExitCode(),
+               session.app->ApiCalls(), session.app->Error() ? session.app->Error() : "(null)");
+    // MS-DOS mode ends with its program: Windows boots again.
+    if (X86::Application::DosModeBoot() && !reboot && !interrupted && !expired && running &&
+        (session.app->Status() == X86::Application::Exited || session.app->Status() == X86::Application::Failed))
+    {
+        printf("NEO98 HOST MS-DOS mode ends; Windows starts again\n");
+        reboot = true;
+    }
+    if (!options.screenshot.empty() && !session.Screenshot(options.screenshot)) return 1;
+    if (session.app->Status() == X86::Application::Failed) fprintf(stderr, "%s\n", session.app->Error());
+    if (reboot)
+    {
+        std::vector<std::string> arguments;
+        for (int i = 0; i < argc; ++i)
+        {
+            if ((!strcmp(argv[i], "--scale") || !strcmp(argv[i], "--open-host")) && i + 1 < argc) { ++i; continue; }
+            if (!strcmp(argv[i], "--fullscreen") || !strcmp(argv[i], "--no-fullscreen") ||
+                !strcmp(argv[i], "--online") || !strcmp(argv[i], "--offline")) continue;
+            // What the menu put into a drive replaces what the start named.
+            if ((!strcmp(argv[i], "--drive") || !strcmp(argv[i], "--drive-readonly")) && i + 1 < argc && !added_drive_d.empty() &&
+                (argv[i + 1][0] == 'D' || argv[i + 1][0] == 'd') && argv[i + 1][1] == '=') { ++i; continue; }
+            if (!strcmp(argv[i], "--cdrom") && i + 1 < argc)
+            {
+                const char *path = argv[i + 1];
+                const char letter = path[0] && path[1] == '=' ? char(HostVolume::Fold(path[0])) : 'D';
+                if (changed_cdroms.count(letter)) { ++i; continue; }
+            }
+            arguments.emplace_back(argv[i]);
+        }
+        if (!added_drive_d.empty()) { arguments.emplace_back("--drive"); arguments.emplace_back("D=" + added_drive_d); }
+        for (const auto &medium : changed_cdroms)
+            if (!medium.second.empty())
+            {
+                arguments.emplace_back("--cdrom");
+                arguments.emplace_back(std::string(1, medium.first) + "=" + medium.second);
+            }
+        arguments.emplace_back(fullscreen ? "--fullscreen" : "--no-fullscreen");
+        arguments.emplace_back(online ? "--online" : "--offline");
+        arguments.emplace_back("--scale");
+        arguments.emplace_back(std::to_string(scale));
+        printf("NEO98 HOST restart reason=%s\n", exitwindows_reboot ? "exitwindows" : X86::Application::DosModeBoot() ? "ms-dos mode" : "menu");
+        fflush(stdout);
+        // The new image starts from the drive and the registry's journal:
+        // what Windows wrote goes there first.
+        if (exitwindows_reboot) X86::Application::SystemExitHives();
+        if (exitwindows_reboot && dos_mode_next && *X86::Application::DosModeProgram())
+        {
+            setenv("NEO98_DOS_MODE", X86::Application::DosModeProgram(), 1);
+            setenv("NEO98_DOS_MODE_COMMAND", X86::Application::DosModeCommand(), 1);
+        }
+        Files::System().Flush();
+        Registry::Flush();
+        X86::Application::SetHostCursorProvider(nullptr, nullptr);
+        session.Stop();
+        cd.reset();
+        texture.reset(); renderer.reset(); window.reset();
+        return StartAgain(arguments);
+    }
+    if (interrupted) return 130;
+    if (expired) return 124;
+    return 0;
+}

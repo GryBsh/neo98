@@ -14,6 +14,7 @@ import selectors
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -325,6 +326,8 @@ def _extract(cabinet, filename, expected_size):
     """Pipe one selected file with bounded memory, diagnostics and runtime."""
     if not SAFE_NAME.fullmatch(filename) or not 0 < expected_size <= MAX_FILE:
         _fail(f'Invalid extraction request for {filename}')
+    if sys.platform == 'win32':
+        return _extract_to_folder(cabinet, filename, expected_size)
     try:
         process = subprocess.Popen(['cabextract', '-q', '-p', '-F', filename, str(cabinet)],
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -363,6 +366,27 @@ def _extract(cabinet, filename, expected_size):
         process.wait()
         process.stdout.close()
         process.stderr.close()
+
+
+def _extract_to_folder(cabinet, filename, expected_size):
+    """_extract on Windows. The standard output of cabextract is a text stream
+    there (every byte 10 leaves as 13 10), and select() takes sockets only, so
+    the file goes into a private folder; the timeout bounds what it writes.
+    That folder is the working directory: cabextract cannot create "J:/..."."""
+    with tempfile.TemporaryDirectory(prefix='neo98-cabinet-') as folder:
+        try:
+            result = subprocess.run(['cabextract', '-q', '-F', filename, str(Path(cabinet).resolve())],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                    cwd=folder, timeout=EXTRACT_TIMEOUT)
+        except FileNotFoundError:
+            _fail('cabextract is required to validate this ISO')
+        except subprocess.TimeoutExpired:
+            _fail(f'Cabinet extraction timed out for {filename}')
+        files = [path for path in Path(folder).rglob('*') if path.is_file()]
+        if result.returncode or len(files) != 1 or files[0].stat().st_size != expected_size:
+            detail = result.stderr.decode('utf-8', 'replace').strip()[:500]
+            _fail(f'Cannot extract {filename}: truncated/missing cabinet data. {detail}')
+        return files[0].read_bytes()
 
 
 def _sources(index, filename):

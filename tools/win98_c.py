@@ -357,6 +357,14 @@ def snapshot_pristine(folder: Path) -> Path:
     target = pristine_folder(folder)
     _remove(target)
     journal(target).unlink(missing_ok=True)
+    if sys.platform == "win32":
+        # Windows has no cp; a copy with the times and the read-only
+        # attributes, which is what the manifest compares.
+        shutil.copytree(folder, target)
+        if journal(folder).is_file():
+            shutil.copy2(journal(folder), journal(target))
+        _write_manifest(target, "clone of the folder at the end of setup")
+        return target
     copy = ["cp", "-c", "-R"] if sys.platform == "darwin" else ["cp", "-a", "--reflink=auto"]
     subprocess.run([*copy, str(folder), str(target)], check=True)
     if journal(folder).is_file():
@@ -368,7 +376,11 @@ def snapshot_pristine(folder: Path) -> Path:
 
 def _remove(target: Path):
     if target.exists():
-        subprocess.run(["chmod", "-R", "u+w", str(target)], check=True)
+        if sys.platform == "win32":
+            import windows_host
+            windows_host.make_writable(target)
+        else:
+            subprocess.run(["chmod", "-R", "u+w", str(target)], check=True)
         shutil.rmtree(target)
 
 
@@ -409,7 +421,7 @@ def _rebuild_pristine(live: Path, target: Path) -> Path:
 
 def pristine(folder: Path | None = None) -> Path:
     """The intact snapshot of setup's state, made or repaired when needed."""
-    import fcntl
+    import host_lock as fcntl
     live = Path(folder).resolve() if folder is not None else live_folder()
     target = pristine_folder(live)
     with open(live.parent / (target.name + ".lock"), "w") as lock:

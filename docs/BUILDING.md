@@ -214,6 +214,20 @@ Neo98 that is limited to the GPL version 2, so a Linux package with shaderc
 is distributed under the GPL version 3. The Mac app contains Unicorn and
 stays under version 2. Neo98's own license, GPL-2.0-or-later, allows both.
 
+## Windows
+
+The Windows version is experimental. It is built with clang in the UCRT64
+environment of MSYS2 and runs x86 code in Unicorn; it has no 3D graphics,
+MS-DOS programs, saved states or seamless view yet.
+
+```sh
+python neo98.py setup --iso 'D:\ISOs\Windows 98 Second Edition.iso'
+python neo98.py run
+```
+
+[WINDOWS-HOST.md](WINDOWS-HOST.md) has the packages to install, the
+options of the two programs, how the port works and what is missing.
+
 ## Making a release
 
 `python3 tools/export_release.py DESTINATION` copies the public source tree

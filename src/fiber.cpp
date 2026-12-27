@@ -35,6 +35,12 @@ bool Fiber::Start(Entry function, void *data, unsigned stack_bytes)
 #if defined(__x86_64__)
     // SysV function entry has an eight-byte return slot below a 16-byte boundary.
     callee.words[12] -= 8;
+#ifdef _WIN32
+    // The stack as the thread block names it: Windows unwinds an exception
+    // only through frames between these (src/fiber_x86_64_windows.S).
+    callee.words[7] = (unsigned long long)stack + size;
+    callee.words[8] = callee.words[9] = (unsigned long long)stack;
+#endif
     asm volatile("stmxcsr %0" : "=m"(callee.words[22]));
     asm volatile("fnstcw %0" : "=m"(callee.words[23]));
 #else

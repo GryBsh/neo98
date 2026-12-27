@@ -142,14 +142,23 @@ inline bool Parse(int argc, char **argv, Options &out)
     }
     return true;
 }
+// The host system in what the hosts print: the Windows hosts are built from
+// this session too (tools/neo98_windows.cpp, docs/WINDOWS-HOST.md).
+#ifdef _WIN32
+constexpr const char *HostName = "Windows", *HostTitle = "Windows x64, x86 execution by Unicorn", *HostReport = "windows-x64-unicorn";
+#else
+constexpr const char *HostName = "Linux", *HostTitle = "Linux x64, native x86 execution", *HostReport = "linux-x64-native";
+#endif
 inline void Help(bool window)
 {
-    printf("Neo98 on Linux x64, native x86 execution\n"
+    printf("Neo98 on %s\n"
            "Usage: %s --exe 'C:\\WINDOWS\\NOTEPAD.EXE' [options]\n"
            "  --drive-c FOLDER       Drive C:; defaults to NEO98_WIN98_ROOT or build/win98-c\n"
+#ifndef _WIN32
            "  --game-machine FOLDER  Start a game machine\n"
            "  --load-state ID        Load a game-machine state (graphical host)\n"
            "  --setup-linux          Open Linux setup (graphical host)\n"
+#endif
            "  --drive D=FOLDER       Additional drives\n"
            "  --cdrom IMAGE         Mount an ISO, CUE or folder as CD-ROM\n"
            "  --command LINE        Guest command line\n"
@@ -157,12 +166,19 @@ inline void Help(bool window)
            "  --time-limit SECONDS  Stop after this interval; otherwise wait for guest exit\n"
            "  --host-clock          Start at the host's date and time; forget what Windows set\n"
            "  --offline             Disconnect guest networking\n"
+#ifndef _WIN32
            "  --wifi                Expose host Wi-Fi in Windows\n"
+#endif
            "  --no-microphone       Disable the Windows microphone\n"
            "  --net-listen ADDRESS   127.0.0.1, any or an IPv4 address for game servers\n"
            "  --desktop WIDTHxHEIGHT  Guest desktop size\n"
            "  --screenshot FILE    Save the screen as PNG\n"
-           "  --verbose             Log API calls\n", window ? "neo98-host" : "neo98-cli");
+           "  --verbose             Log API calls\n", HostTitle, window ? "neo98-host" : "neo98-cli");
+#ifdef _WIN32
+    if (window) puts("  --scale N              Window pixels per guest pixel, 1 to 4\n"
+                     "  --fullscreen           Start in full screen\n"
+                     "  F11 toggles full screen; Ctrl+Alt lets go of a mouse a game holds.");
+#else
     if (window) puts("  --seamless             Show guest windows on the Linux desktop\n"
                      "  --no-seamless          Show the guest desktop in one window\n"
                      "  --game-machine FOLDER  Game machine with separate write layers\n"
@@ -170,6 +186,7 @@ inline void Help(bool window)
                      "  --state-load FILE      Start the machine from such a file\n"
                      "  Ctrl+Shift+M opens the machine menu; Ctrl+Shift+S toggles seamless view.\n"
                      "  F11 toggles full screen.");
+#endif
 }
 inline bool verbose = false;
 // --quiet leaves out the line of every API call, as on macOS; what the
@@ -392,10 +409,10 @@ class Session
     }
     void Describe() const
     {
-        fprintf(stderr, "NEO98 Linux state=%u calls=%u callbacks=%u windows=%u children=%u error=%s\n",
-                app->Status(), app->ApiCalls(), app->Callbacks(), User::LiveWindows(), X86::Application::LiveChildren(), app->Error());
+        fprintf(stderr, "NEO98 %s state=%u calls=%u callbacks=%u windows=%u children=%u error=%s\n",
+                HostName, app->Status(), app->ApiCalls(), app->Callbacks(), User::LiveWindows(), X86::Application::LiveChildren(), app->Error());
         for (unsigned i = 0; const char *failure = X86::Application::FailedChild(i); ++i)
-            fprintf(stderr, "NEO98 Linux child failed: %s\n", failure);
+            fprintf(stderr, "NEO98 %s child failed: %s\n", HostName, failure);
     }
     // A successful exec keeps the descriptor. The next process reclaims it.
     void PrepareRestart()
@@ -430,7 +447,7 @@ class Session
     void Report(const char *reason, X86::Application &process)
     {
         auto report = std::make_unique<CrashReport::Report>();
-        CrashFiles::Describe(*report, reason, "linux-x64-native", argc, argv);
+        CrashFiles::Describe(*report, reason, HostReport, argc, argv);
         process.CollectCrashReport(*report); int width, height; User::PixelsSize(width, height); char path[1024];
         CrashFiles::Write(*report, options.reports.c_str(), User::Pixels(), width, height, path, sizeof path);
     }

@@ -33,11 +33,11 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / 'third_party/unicorn'
 OUT = ROOT / 'build/unicorn-host'
-LIBRARY_NAME = 'libunicorn.2.dylib' if sys.platform == 'darwin' else 'libunicorn.so.2'
+LIBRARY_NAME = {'darwin': 'libunicorn.2.dylib', 'win32': 'libunicorn.dll'}.get(sys.platform, 'libunicorn.so.2')
 CMAKE_ARGUMENTS = ['-DCMAKE_BUILD_TYPE=Release', '-DUNICORN_ARCH=x86', '-DBUILD_SHARED_LIBS=ON',
                    '-DUNICORN_BUILD_TESTS=OFF', '-DUNICORN_INSTALL=OFF',
-                   f'-DCMAKE_C_FLAGS=-ffile-prefix-map={ROOT}=.',
-                   f'-DCMAKE_CXX_FLAGS=-ffile-prefix-map={ROOT}=.']
+                   f'-DCMAKE_C_FLAGS=-ffile-prefix-map={ROOT.as_posix()}=.',
+                   f'-DCMAKE_CXX_FLAGS=-ffile-prefix-map={ROOT.as_posix()}=.']
 
 
 def patch_uc_c(text):
@@ -772,7 +772,7 @@ def patched_sources(without=()):
         if group in without:
             continue
         for name, function in files.items():
-            texts[name] = function(texts.get(name) or (SOURCE / name).read_text())
+            texts[name] = function(texts.get(name) or (SOURCE / name).read_text(encoding='utf-8'))
     return texts
 
 
@@ -802,7 +802,9 @@ def clone_tree(target):
     # shares main's imports), cp -R would copy the link, and the patches would
     # then be written into the pinned source itself.
     origin = SOURCE.resolve()
-    if subprocess.run(['cp', '-Rc', str(origin), str(target)], capture_output=True).returncode:
+    if sys.platform == 'win32':
+        shutil.copytree(origin, target)
+    elif subprocess.run(['cp', '-Rc', str(origin), str(target)], capture_output=True).returncode:
         subprocess.run(['cp', '-R', str(origin), str(target)], check=True, capture_output=True)
     if target.is_symlink() or target.resolve() == origin:
         raise SystemExit(f'{target} is not a copy of {origin}; refusing to patch the pinned source')
@@ -824,7 +826,7 @@ def library(force=False, without=()):
     source, build = OUT / 'source', OUT / 'build'
     clone_tree(source)
     for name, text in patched.items():
-        (source / name).write_text(text)
+        (source / name).write_bytes(text.encode('utf-8'))
     shutil.rmtree(build, ignore_errors=True)
     environment = dict(os.environ)
     subprocess.run(['cmake', '-S', str(source), '-B', str(build), '-G', 'Ninja', *CMAKE_ARGUMENTS],
@@ -835,6 +837,10 @@ def library(force=False, without=()):
     subprocess.run(['cmake', '--build', str(build), '--parallel', jobs], check=True, env=environment, cwd=ROOT)
     result.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(build / LIBRARY_NAME, result)
+    if sys.platform == 'win32':
+        # The link takes the import library; the program loads the DLL from
+        # its own folder (tools/native_app.py, unicorn_link).
+        shutil.copy2(build / (LIBRARY_NAME + '.a'), result.parent / (LIBRARY_NAME + '.a'))
     if sys.platform == 'darwin':
         # The runners link with -rpath on this directory, so the library has to
         # name itself the way the loader will look it up.

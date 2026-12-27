@@ -18,6 +18,10 @@ constexpr char Maker[] = "NEO98";
 #define NEO98_HARDWARE_MODEL "ARM64 Mac"
 #define NEO98_HARDWARE_HOSTS "ARM64 Macs"
 #define NEO98_HARDWARE_GPU "Metal"
+#elif defined(_WIN32)
+#define NEO98_HARDWARE_MODEL "Windows PC"
+#define NEO98_HARDWARE_HOSTS "Windows PCs"
+#define NEO98_HARDWARE_GPU "Vulkan"
 #else
 #define NEO98_HARDWARE_MODEL "Linux PC"
 #define NEO98_HARDWARE_HOSTS "Linux PCs"

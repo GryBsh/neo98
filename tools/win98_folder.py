@@ -526,7 +526,7 @@ def write_sidecar(directory, records):
 
 
 def write_volume(folder, serial, label):
-    (Path(folder) / ".neo98-volume").write_text(f"{serial:08x}\t{label}\n", encoding="latin-1")
+    (Path(folder) / ".neo98-volume").write_bytes(f"{serial:08x}\t{label}\n".encode("latin-1"))
 
 
 # Windows Setup keeps a copy of its answer file, product key included, in

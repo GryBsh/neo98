@@ -45,7 +45,7 @@ def run_logged(command):
 def machine_runs(drive_c):
     """Whether a host already runs on this drive C: (tools/host_single.h): it
     holds a lock on the file <folder>.host-lock beside the folder."""
-    import fcntl
+    import host_lock as fcntl
     lock = Path(str(Path(drive_c).resolve()) + '.host-lock')
     try:
         with lock.open('r') as handle:
@@ -147,7 +147,8 @@ def main():
         drives.append('--no-registry-file')
     from app_programs import application
     from native_app import build_host
-    binary = ROOT / 'build/native-app/neo98-host' if args.no_build else build_host(vulkan=gpu == 'vulkan')
+    from native_app import executable
+    binary = ROOT / 'build/native-app' / executable('neo98-host') if args.no_build else build_host(vulkan=gpu == 'vulkan')
     if args.game_machine:
         command = [str(binary), '--game-machine', args.game_machine]
         if args.scale is not None: command += ['--scale', str(args.scale)]
@@ -183,8 +184,8 @@ def main():
         command.append('--seamless')
     if args.no_seamless:
         command.append('--no-seamless')
-    platform = 'Linux x64' if sys.platform.startswith('linux') else 'macOS'
-    menu_hint = 'Ctrl+Shift+M opens the machine menu.' if sys.platform.startswith('linux') else 'Use the Machine menu for restart, media and reports.'
+    platform = 'Linux x64' if sys.platform.startswith('linux') else 'Windows' if sys.platform == 'win32' else 'macOS'
+    menu_hint = 'Ctrl+Shift+M opens the machine menu.' if sys.platform.startswith('linux') else 'F11 toggles full screen.' if sys.platform == 'win32' else 'Use the Machine menu for restart, media and reports.'
     print(hint if args.exe else
           f"Windows 98 {entry['window']} in a {platform} host window. {menu_hint} Close the window to exit.", flush=True)
     if not args.ram_drive and machine_runs(args.drive_c or folder):

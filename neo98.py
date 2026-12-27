@@ -58,6 +58,14 @@ def analysis_python():
     environment = BUILD / "analysis-venv"
     python = environment / "bin/python"
     modules = "pefile, unicorn, capstone, PIL" + (", dmgbuild" if sys.platform == "darwin" else "")
+    if sys.platform == "win32":
+        # The Python of MSYS2 gets these modules from pacman, built for it
+        # (docs/WINDOWS-HOST.md); pip has no packages for that Python.
+        if subprocess.run([sys.executable, "-c", "import " + modules], capture_output=True).returncode:
+            raise RuntimeError("Missing Python modules. In MSYS2 UCRT64: pacman -S mingw-w64-ucrt-x86_64-python-pefile "
+                               "mingw-w64-ucrt-x86_64-python-pillow mingw-w64-ucrt-x86_64-python-capstone "
+                               "mingw-w64-ucrt-x86_64-unicorn")
+        return Path(sys.executable)
     probe = subprocess.run([str(python), "-c", "import " + modules],
                            capture_output=True) if python.exists() else None
     if not probe or probe.returncode:
@@ -334,8 +342,11 @@ def tool_environment():
         candidates + env.get("PATH", "").split(os.pathsep)))
     for tool in ["git", "make", "clang", "clang++", "ld.lld", "llvm-ar",
                  "llvm-objcopy", "llvm-objdump", "llvm-cxxfilt"]:
+        if tool == "make" and sys.platform == "win32":
+            continue    # nothing of the Windows host is built with make
         if not shutil.which(tool, path=env["PATH"]):
-            raise RuntimeError(f"Missing {tool}. On Linux install clang, llvm and lld, or set NEO98_LLVM_BIN. On macOS: brew install llvm lld")
+            raise RuntimeError(f"Missing {tool}. On Linux install clang, llvm and lld, or set NEO98_LLVM_BIN. On macOS: brew install llvm lld. "
+                               "On Windows, in MSYS2 UCRT64: pacman -S mingw-w64-ucrt-x86_64-clang mingw-w64-ucrt-x86_64-lld mingw-w64-ucrt-x86_64-llvm-tools")
     return env
 
 
@@ -400,9 +411,9 @@ def host_command(args, build_only=False):
 
 def cli_command(args):
     from tools import native_app
-    if not native_app.native_x64():
-        raise RuntimeError("cli and build-cli currently require Linux x86_64")
-    binary = ROOT / "build/native-app/neo98-cli"
+    if not native_app.native_x64() and not native_app.windows_x64():
+        raise RuntimeError("cli and build-cli currently require Linux x86_64 or Windows x86_64")
+    binary = ROOT / "build/native-app" / native_app.executable("neo98-cli")
     if not args.no_build:
         # Asset generators import pefile and capstone. Build in the same
         # pinned analysis environment as the GUI host, then run the ELF.
@@ -452,7 +463,7 @@ def main():
         sys.argv = ["neo98.py sdk-build", *sys.argv[2:]]
         return arm64_sdk.main()
     parser = argparse.ArgumentParser(
-        description="NEO98: Windows 98 programs on macOS ARM64 or Linux x64. Without a command: run.",
+        description="NEO98: Windows 98 programs on macOS ARM64, Linux x64 or Windows x64. Without a command: run.",
         epilog="run/host: start Explorer in the host window; build: build the host; "
                "cli/build-cli: Linux terminal runtime; app: platform app package; dmg: macOS disk image; "
                "test: the host test suite (same as test-host).")

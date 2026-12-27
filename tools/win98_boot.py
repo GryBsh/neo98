@@ -46,7 +46,7 @@ def _run(*args):
 
 
 def _private_write(path, data):
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_BINARY', 0), 0o600)
     with os.fdopen(fd, 'wb') as output:
         output.write(data)
     os.chmod(path, 0o600)

@@ -6,6 +6,7 @@ from pathlib import Path, PurePosixPath
 import hashlib
 import json
 import shutil
+import sys
 import tarfile
 import tempfile
 import urllib.request
@@ -16,6 +17,10 @@ PINS = json.loads((ROOT / 'unicorn/dependencies.json').read_text())
 
 # Where each pin is imported to under third_party/.
 DESTINATIONS = {'unicorn': 'unicorn', 'dosbox-pure': 'dosbox-pure', 'stb': 'stb'}
+
+# The code generator Unicorn is built with: that of the ARM Mac, and on
+# Windows, where Unicorn is the engine on x86-64, that of the PC.
+HOST_TCG = 'i386' if sys.platform == 'win32' else 'aarch64'
 
 
 def selected(name, parts):
@@ -35,7 +40,8 @@ def selected(name, parts):
     if name == 'unicorn':
         if parts[0] in ('bindings', 'tests', 'samples', 'docs', '.github', '.gitlab', 'msvc'): return None
         if len(parts) > 2 and parts[:2] == ('qemu', 'target') and parts[2] != 'i386': return None
-        other_tcg = ('arm', 'i386', 'mips', 'ppc', 'riscv', 's390', 'sparc', 'loongarch64')
+        other_tcg = tuple(n for n in ('aarch64', 'arm', 'i386', 'mips', 'ppc', 'riscv', 's390', 'sparc', 'loongarch64')
+                          if n != HOST_TCG)
         if len(parts) > 2 and parts[:2] == ('qemu', 'tcg') and parts[2] in other_tcg: return None
         return PurePosixPath(*parts)
     return None
@@ -52,7 +58,8 @@ def ensure(name):
             path = destination / relative
             if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
                 raise RuntimeError(f'{name} dependency differs: {path}')
-        if name != 'stb' or 'stb_image.h' in previous['files']:
+        if ('stb_image.h' in previous['files'] if name == 'stb' else
+                name != 'unicorn' or f'qemu/tcg/{HOST_TCG}/tcg-target.h' in previous['files']):
             return previous
     destination.parent.mkdir(parents=True, exist_ok=True)
     print(f'Importing {name}: {pin["version"]}', flush=True)

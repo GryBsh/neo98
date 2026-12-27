@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// What the window of the Windows host (tools/neo98_windows.cpp) has from
+// Win32 itself: the menu bar over the guest's screen. The host is compiled
+// against the POSIX layer (tools/host_windows/posix) and cannot include
+// <windows.h>; tools/host_windows/window_shell.cpp is compiled without that
+// layer, and this header is all the two share.
+//
+// The menu only queues requests, as the menu bars of the other hosts do
+// (tools/host_menu.h); the host takes them out of the queue in its loop.
+#pragma once
+#include <string>
+#include <vector>
+struct SDL_Window;
+namespace WindowShell
+{
+enum class Action
+{
+    Open,          // File > Open program...; path set
+    Quit,          // File > Quit
+    Reboot,        // Machine > Restart
+    Report,        // Machine > Write crash report
+    CtrlAltDelete, // Machine > Send Ctrl+Alt+Delete
+    StartMenu,     // Machine > Start menu: Ctrl+Esc belongs to the PC's own Windows
+    Pause,         // Machine > Pause
+    Fullscreen,    // View > Full screen
+    Scale,         // View > Scale; value 1 to 4
+    ChooseDriveD,  // Drives > Folder as drive D:...; path set
+    InsertCdrom,   // Drives > Insert CD-ROM image... or folder; path set
+    EjectCdrom,    // Drives > Eject CD-ROM
+    Network,       // Network > Internet connected
+    Edit,          // Edit > Cut, Copy, Paste; value is the key the guest gets with Ctrl
+};
+struct Request
+{
+    Action action;
+    int value = 0;
+    std::string path; // UTF-8, as the file layer takes it
+};
+// What the menu shows as checked or as information.
+struct State
+{
+    unsigned scale = 1;
+    bool fullscreen = false, paused = false, online = true;
+    std::string cdrom;   // host path behind the CD-ROM drive, empty without one
+    char cdrom_letter = 0;
+    std::string drive_d; // host path behind D:, empty without one
+    bool operator==(const State &other) const
+    {
+        return scale == other.scale && fullscreen == other.fullscreen && paused == other.paused && online == other.online &&
+               cdrom == other.cdrom && cdrom_letter == other.cdrom_letter && drive_d == other.drive_d;
+    }
+};
+// The program has no console of its own (-mwindows). Started from a terminal
+// that did not redirect its output, it writes into that terminal.
+void Console();
+// Gives the window its menu bar; false where the window is not a Win32 one
+// (SDL's dummy driver), which leaves the host without a menu.
+bool Attach(SDL_Window *window);
+// Full screen shows the guest alone.
+void ShowMenu(bool show);
+void Update(const State &state);
+// The next queued request, oldest first.
+bool Next(Request &request);
+// The clipboard of Windows, for the bridge to the one of the guest
+// (src/host_clipboard.h). The sequence moves with every change, also with
+// one this program made.
+unsigned ClipboardSequence();
+// What it holds: 1 text, 4 a picture (X86::HostClipboard's kinds).
+unsigned ClipboardKinds();
+// The text as UTF-16 with CR LF line ends.
+bool ClipboardText(std::u16string &text);
+// The picture as a packed DIB.
+bool ClipboardImage(std::vector<unsigned char> &dib);
+// What a program of the guest copied; null leaves a kind out.
+bool SetClipboard(const char16_t *text, unsigned units, const unsigned char *dib, unsigned dib_bytes);
+// The host's own name for a menu item ("reboot", "scale2", "cdrom", ...), for
+// a script; `path` stands in for what the item's dialog would ask.
+bool Perform(const char *name, const char *path = nullptr);
+// A message of the host itself, over its window.
+void Notice(const char *title, const char *message);
+// Queues a request the host makes itself (a file dropped on the window).
+void Post(const Request &request);
+}
