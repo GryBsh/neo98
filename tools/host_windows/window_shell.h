@@ -61,6 +61,15 @@ void Failure(const char *message);
 bool Attach(SDL_Window *window);
 // Full screen shows the guest alone.
 void ShowMenu(bool show);
+// A window of its own over the picture, for a renderer that shows its
+// pictures itself (Vulkan, tools/host_vulkan.h): a second swap chain cannot
+// share the window with SDL's. It takes no input, so the mouse still
+// reaches the window below. `module` and `child` are the HINSTANCE and the
+// HWND; false without a window.
+bool GpuSurface(void *&module, void *&child);
+// Show it over the whole picture, or hide it for SDL's again. The size is
+// that of the picture in pixels.
+void GpuShow(bool show, int &width, int &height);
 void Update(const State &state);
 // The next queued request, oldest first.
 bool Next(Request &request);

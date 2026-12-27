@@ -4,6 +4,23 @@
 // (Buffers, neo98-kms). Both share the renderer's queue and command fence. A
 // semaphore per swapchain image stays alive until reacquire.
 #pragma once
+#ifdef _WIN32
+// The window of Windows (Desktop). vulkan_win32.h needs windows.h, which the
+// POSIX layer of the Windows host keeps out of this file
+// (docs/WINDOWS-HOST.md), so its one structure and function are named here.
+extern "C"
+{
+struct Neo98Win32SurfaceCreateInfo
+{
+    VkStructureType sType;
+    const void *pNext;
+    VkFlags flags;
+    void *hinstance, *hwnd;
+};
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateWin32SurfaceKHR(VkInstance, const Neo98Win32SurfaceCreateInfo *,
+                                                       const VkAllocationCallbacks *, VkSurfaceKHR *);
+}
+#else
 #include <X11/Xlib.h>
 #include <linux/dma-buf.h>
 #include <sys/ioctl.h>
@@ -11,8 +28,15 @@
 #include <vulkan/vulkan_xlib.h>
 #undef None
 #undef Status
+#endif
 namespace HostVulkan::Presentation
 {
+// The instance extension of the window system Desktop draws into.
+#ifdef _WIN32
+constexpr const char *SurfaceExtension = "VK_KHR_win32_surface";
+#else
+constexpr const char *SurfaceExtension = VK_KHR_XLIB_SURFACE_EXTENSION_NAME;
+#endif
 // The pass that draws the guest's picture into an image of the screen.
 class Painter
 {
@@ -237,12 +261,21 @@ class Desktop final : public Painter
         return true;
     }
   public:
+#ifdef _WIN32
+    // module: the HINSTANCE of the program, window: the HWND.
+    bool Open(VkInstance inst, VkPhysicalDevice phys, VkDevice dev, VkQueue q, unsigned fam, void *module, void *window)
+    {
+        instance = inst; physical = phys; device = dev; queue = q; family = fam;
+        Neo98Win32SurfaceCreateInfo info{VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR, nullptr, 0, module, window};
+        if (!Good(vkCreateWin32SurfaceKHR(instance, &info, nullptr, &surface), "surface")) return false;
+#else
     bool Open(VkInstance inst, VkPhysicalDevice phys, VkDevice dev, VkQueue q, unsigned fam, void *display, unsigned long window)
     {
         instance = inst; physical = phys; device = dev; queue = q; family = fam;
         VkXlibSurfaceCreateInfoKHR info{VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR};
         info.dpy = static_cast<Display *>(display); info.window = window;
         if (!Good(vkCreateXlibSurfaceKHR(instance, &info, nullptr, &surface), "surface")) return false;
+#endif
         VkBool32 supported = VK_FALSE;
         if (!Good(vkGetPhysicalDeviceSurfaceSupportKHR(physical, family, surface, &supported), "queue") || !supported) return false;
         if (!MakeLayout()) return false;
@@ -284,6 +317,21 @@ class Desktop final : public Painter
         return Good(result, "present");
     }
 };
+#ifdef _WIN32
+// Windows has no display engine that takes buffers from a program: the
+// extensions are never there, and nothing of this is called.
+class Buffers final
+{
+  public:
+    static constexpr const char *InstanceExtensions[] = {"NEO98_no_screen_buffers"};
+    static constexpr const char *DeviceExtensions[] = {"NEO98_no_screen_buffers"};
+    bool Open(VkInstance, VkPhysicalDevice, VkDevice, VkQueue, unsigned, unsigned, unsigned, const std::vector<uint64_t> &, bool) { return false; }
+    void Next() {}
+    void Record(VkCommandBuffer, VkImageView, const VkViewport &, const unsigned *) {}
+    bool Take(ScreenBuffer &, bool &) { return false; }
+    VkSemaphore Finished() const { return VK_NULL_HANDLE; }
+};
+#else
 // Two pictures of the screen's size in memory the display engine reads: the
 // one it shows and the one that is drawn. They leave as dmabufs (XRGB8888);
 // the fence of the drawing goes into the buffer, so the flip waits for the
@@ -465,4 +513,5 @@ class Buffers final : public Painter
         return true;
     }
 };
+#endif
 }

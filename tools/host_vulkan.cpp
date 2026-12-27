@@ -1171,9 +1171,9 @@ class Vulkan final : public Gpu::Backend
         auto extension = [&](const char *name) { return std::any_of(available.begin(), available.end(),
             [&](auto &e) { return !strcmp(e.extensionName, name); }); };
         std::vector<const char *> extensions;
-        if (extension(VK_KHR_SURFACE_EXTENSION_NAME) && extension(VK_KHR_XLIB_SURFACE_EXTENSION_NAME))
+        if (extension(VK_KHR_SURFACE_EXTENSION_NAME) && extension(Presentation::SurfaceExtension))
         {
-            extensions = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_XLIB_SURFACE_EXTENSION_NAME};
+            extensions = {VK_KHR_SURFACE_EXTENSION_NAME, Presentation::SurfaceExtension};
             presentation_support = true;
         }
         buffer_support = std::all_of(std::begin(Presentation::Buffers::InstanceExtensions), std::end(Presentation::Buffers::InstanceExtensions), extension);
@@ -1979,7 +1979,11 @@ class Vulkan final : public Gpu::Backend
         return true;
     }
   public:
+#ifdef _WIN32
+    bool AttachX11(void *display, void *window)
+#else
     bool AttachX11(void *display, unsigned long window)
+#endif
     {
         if (!presentation_support || failed) return false;
         auto made = std::make_unique<Presentation::Desktop>();
@@ -2317,11 +2321,19 @@ Gpu::Backend *Install()
     installed = backend.get();
     return installed;
 }
+#ifdef _WIN32
+bool AttachWin32(void *module, void *window)
+{
+    auto *backend = static_cast<Vulkan *>(Install());
+    return backend && backend->AttachX11(module, window);
+}
+#else
 bool AttachX11(void *display, unsigned long window)
 {
     auto *backend = static_cast<Vulkan *>(Install());
     return backend && backend->AttachX11(display, window);
 }
+#endif
 bool AttachScreen(unsigned width, unsigned height, const unsigned long long *layouts, unsigned count)
 {
     auto *backend = static_cast<Vulkan *>(Install());

@@ -260,7 +260,8 @@ int main(int argc, char **argv)
     X86::Application::SetSessionEndHook(&session_end, EndSession);
     static HostAudio::Device audio;
     audio.Install();
-    X86::Application::SetGpuBackend(HostGpu::Install());
+    Gpu::Backend *const gpu_backend = HostGpu::Install();
+    X86::Application::SetGpuBackend(gpu_backend);
     const auto mounted = HostVolume::Scan(argc, argv);
     if (mounted.drive_c) printf("NEO98 HOST drive C: %s\n", mounted.drive_c);
     if (!session.Start(true))
@@ -312,6 +313,28 @@ int main(int argc, char **argv)
         SDL_PumpEvents();
         if (!fullscreen) SDL_SetWindowSize(window.get(), window_width, window_height);
     }
+#ifdef NEO98_WITH_VULKAN
+    // The picture of a Direct3D or Glide program stays on the GPU and goes
+    // from there into a window over SDL's (WindowShell::GpuSurface), as on
+    // Linux into the X11 window. NEO98_VULKAN_PRESENT=copy reads it back.
+    bool vulkan_desktop = false;
+    if (gpu_backend && !(getenv("NEO98_VULKAN_PRESENT") && !strcmp(getenv("NEO98_VULKAN_PRESENT"), "copy")))
+    {
+        void *module = nullptr, *child = nullptr;
+        if (WindowShell::GpuSurface(module, child)) vulkan_desktop = HostVulkan::AttachWin32(module, child);
+    }
+    static bool scanout_enabled;
+    scanout_enabled = vulkan_desktop;
+    if (vulkan_desktop)
+        User::SetHostScanoutProvider(&scanout_enabled, [](void *context, const unsigned char *bits, bool read) {
+            if (read) { HostVulkan::ReadScanout(bits); return true; }
+            return *static_cast<bool *>(context) && HostVulkan::CanPresent(bits);
+        });
+    struct VulkanEnd { ~VulkanEnd() { User::SetHostScanoutProvider(nullptr, nullptr); HostVulkan::Detach(); } } vulkan_end;
+    printf("NEO98 HOST 3D graphics: %s\n", !gpu_backend ? "none (no Vulkan device)" : vulkan_desktop ? "Vulkan, shown from the GPU" : "Vulkan, read back");
+#else
+    (void)gpu_backend;
+#endif
 
     // SetCursorPos of the guest moves the pointer of the PC.
     X86::Application::SetHostCursorProvider(renderer.get(), [](void *context, int x, int y) {
@@ -759,7 +782,7 @@ int main(int argc, char **argv)
         last_console_hash = session.app->ConsoleFrameHash();
         last_console = pixels;
         if (pixels) { if (!User::DisplayPower()) { width = 800; height = 600; } }
-        else pixels = User::Pixels();
+        else if (!User::DeferScreenRead()) pixels = User::Pixels();
         if (width != texture_width || height != texture_height)
         {
             // The desktop has another size: the window follows it.
@@ -777,8 +800,37 @@ int main(int argc, char **argv)
             printf("NEO98 HOST screen %dx%d\n", width, height);
         }
         const auto now = std::chrono::steady_clock::now();
-        if (texture_dirty && pixels && now - last_present >= std::chrono::milliseconds(16))
+        bool gpu_shown = false;
+#ifdef NEO98_WITH_VULKAN
+        // A picture that lies on the GPU goes from there to the screen.
+        if (texture_dirty && !pixels && vulkan_desktop && !paused && now - last_present >= std::chrono::milliseconds(16))
         {
+            int output_width = 0, output_height = 0;
+            WindowShell::GpuShow(true, output_width, output_height);
+            if (output_width > 0 && output_height > 0 &&
+                HostVulkan::Present(User::ScanoutBits(), output_width, output_height, width, height))
+            {
+                gpu_shown = true;
+                last_present = now;
+                texture_dirty = false;
+            }
+            else
+            {
+                fprintf(stderr, "NEO98 Vulkan presentation falls back to CPU image\n");
+                scanout_enabled = vulkan_desktop = false;
+                User::SetHostScanoutProvider(nullptr, nullptr);
+                HostVulkan::Detach();
+            }
+        }
+        scanout_enabled = vulkan_desktop && !paused;
+        // Paused, or after the fallback, the picture comes back from the GPU.
+        if (texture_dirty && !pixels && !last_console && (!vulkan_desktop || paused)) pixels = User::Pixels();
+#endif
+        if (!gpu_shown && texture_dirty && pixels && now - last_present >= std::chrono::milliseconds(16))
+        {
+#ifdef NEO98_WITH_VULKAN
+            { int w = 0, h = 0; WindowShell::GpuShow(false, w, h); }
+#endif
             SDL_UpdateTexture(texture.get(), nullptr, pixels, width * 4);
             if (paused) SDL_SetTextureColorMod(texture.get(), 102, 102, 102);
             else SDL_SetTextureColorMod(texture.get(), 255, 255, 255);

@@ -19,7 +19,8 @@ def generate(output=None, compiler=None):
         local = ROOT / 'build/toolchain/usr/bin/glslangValidator'
         compiler = str(local) if local.is_file() else None
     if not compiler:
-        raise RuntimeError('glslangValidator is missing. Install glslang-tools to build Vulkan support.')
+        raise RuntimeError('glslangValidator is missing. Install glslang-tools to build Vulkan support '
+                           '(MSYS2 UCRT64: pacman -S mingw-w64-ucrt-x86_64-glslang).')
     sections = ['// Generated from tools/shaders/linux_basic.* by build_vulkan_shaders.py.\n#pragma once\n']
     with tempfile.TemporaryDirectory() as directory:
         for stage in ('vert', 'clip_vert', 'frag', 'glide_vert', 'glide_frag', 'w_frag', 'flat_vert', 'flat_frag', 'flat_w_frag', 'present_vert', 'present_frag'):
@@ -45,12 +46,12 @@ def generate(output=None, compiler=None):
                          ('program_helpers', 'linux_program_helpers.glsl'),
                          ('program_frag_main', 'linux_program_frag_main.glsl'),
                          ('program_vert_main', 'linux_program_vert_main.glsl')):
-        source = (ROOT / 'tools/shaders' / name).read_text()
+        source = (ROOT / 'tools/shaders' / name).read_text(encoding='utf-8')
         sections.append(f'static const char Vulkan_{symbol}_source[] = R"NEO98({source})NEO98";\n')
     output.parent.mkdir(parents=True, exist_ok=True)
     text = '\n'.join(sections)
-    if not output.exists() or output.read_text() != text:
-        output.write_text(text)
+    if not output.exists() or output.read_text(encoding='utf-8') != text:
+        output.write_text(text, encoding='utf-8', newline='\n')
     return output
 
 

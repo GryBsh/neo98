@@ -235,13 +235,29 @@ def build_windows_host(name, replaced, sanitized):
         raise RuntimeError('The Windows host has no sanitizer build')
     from native_build import compile_objects
     cflags, library, runtime = windows_sdl()
+    libraries = [str(library), '-mwindows', '-lole32', '-luuid']
+    # As on Linux: Vulkan unless NEO98_WITH_VULKAN=0 (--gpu none).
+    with_vulkan = os.environ.get('NEO98_WITH_VULKAN', '1') == '1'
+    if with_vulkan:
+        # The loader of MSYS2 goes beside the program, so that the host also
+        # starts on a PC without a Vulkan driver; shaderc is opened by name
+        # when a program brings a shader (tools/vulkan_program.cpp).
+        prefix = windows_prefix()
+        loader, shaderc = prefix / 'lib/libvulkan-1.dll.a', prefix / 'bin/libshaderc_shared.dll'
+        if not loader.is_file() or not shaderc.is_file() or not (prefix / 'include/vulkan/vulkan.h').is_file():
+            raise RuntimeError('Missing Vulkan. In MSYS2 UCRT64: pacman -S mingw-w64-ucrt-x86_64-vulkan-headers '
+                               'mingw-w64-ucrt-x86_64-vulkan-loader mingw-w64-ucrt-x86_64-shaderc '
+                               'mingw-w64-ucrt-x86_64-glslang, or build with --gpu none')
+        cflags = [*cflags, '-DNEO98_WITH_VULKAN']
+        libraries.append(str(loader))
+        runtime = [*runtime, shaderc]
     shell = compile_objects(ROOT, [ROOT / 'tools/host_windows/window_shell.cpp'],
                             ['-std=c++17', '-O2', '-g', '-D_WIN32_WINNT=0x0A00', *cflags],
                             neo98.tool_environment(), ROOT / 'build/native-app/object-cache-fast')
     # -mwindows: no console window opens with the program; started from a
     # terminal it writes there (WindowShell::Console).
-    binary = build_fast('neo98_windows.cpp', name, compile_flags=cflags, link_flags=[str(library), '-mwindows', '-lole32', '-luuid'],
-                        extra_inputs=shell, replaced=replaced)
+    binary = build_fast('neo98_windows.cpp', name, compile_flags=cflags, link_flags=libraries,
+                        extra_inputs=[*shell, *(vulkan_objects() if with_vulkan else [])], replaced=replaced)
     beside(binary, runtime)
     windows_dependencies(binary, runtime)
     return binary

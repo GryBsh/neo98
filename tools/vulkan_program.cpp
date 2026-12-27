@@ -57,7 +57,12 @@ struct Compiler
             }
         }
 #endif
+#ifdef _WIN32
+        // The build puts the DLL of MSYS2 beside the program (tools/native_app.py).
+        library = dlopen(path ? path : "libshaderc_shared.dll", RTLD_NOW | RTLD_LOCAL);
+#else
         library = dlopen(path ? path : "libshaderc.so.1", RTLD_NOW | RTLD_LOCAL);
+#endif
         if (!library && !path)
             library =
                 dlopen("build/toolchain/usr/lib/x86_64-linux-gnu/libshaderc.so.1", RTLD_NOW | RTLD_LOCAL);

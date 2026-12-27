@@ -2,9 +2,10 @@
 
 Neo98 builds and runs on 64-bit Windows 10 and 11 with the compilers of
 MSYS2. This host is experimental and newer than the Linux one: the Windows
-98 desktop, its programs, sound, networking and the command-line host work;
-3D graphics, MS-DOS programs, saved states, game machines and the seamless
-view do not yet (see [What is missing](#what-is-missing)).
+98 desktop, its programs, sound, networking, Direct3D on the graphics card
+and the command-line host work; MS-DOS programs, saved states, game
+machines and the seamless view do not yet (see
+[What is missing](#what-is-missing)).
 
 There are two programs, both in `build/native-app`:
 
@@ -27,7 +28,9 @@ pacman -S --needed git make patch \
     mingw-w64-ucrt-x86_64-nasm mingw-w64-ucrt-x86_64-sdl2-compat \
     mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-python-pefile \
     mingw-w64-ucrt-x86_64-python-pillow mingw-w64-ucrt-x86_64-python-capstone \
-    mingw-w64-ucrt-x86_64-unicorn
+    mingw-w64-ucrt-x86_64-unicorn \
+    mingw-w64-ucrt-x86_64-vulkan-headers mingw-w64-ucrt-x86_64-vulkan-loader \
+    mingw-w64-ucrt-x86_64-shaderc mingw-w64-ucrt-x86_64-glslang
 git clone https://github.com/horvath456/neo98.git
 cd neo98
 python neo98.py build       # build/native-app/neo98-host.exe
@@ -147,6 +150,20 @@ that chose the hosted Linux path now choose it on Windows too.
   `tools/host_windows/window_shell.cpp` adds what is Win32: the menu bar,
   the file dialogs, the clipboard and the console of a host started from a
   terminal.
+- **3D graphics** are the Vulkan renderer of the Linux host
+  (`tools/host_vulkan.cpp`), unchanged but for the surface it shows on.
+  Direct3D of the guest draws on the graphics card of the PC; `--gpu none`
+  builds a host without it, and `NEO98_GPU=none` in the environment turns
+  it off for one start. A picture that lies on the GPU, such as the frames
+  of a full-screen game, goes from there to the screen: into a child
+  window over SDL's, because two swap chains cannot share one window
+  (`WindowShell::GpuSurface`). The child is disabled, so the mouse still
+  reaches the window below; it is hidden again when the desktop comes
+  back. `NEO98_VULKAN_PRESENT=copy` reads every picture back instead. The
+  shaders of a Direct3D 8 or 9 program are compiled while it runs by
+  `libshaderc_shared.dll`, which the build puts beside the program with
+  `vulkan-1.dll`, the Vulkan loader. A PC without a Vulkan driver gets no
+  3D device and everything else as before.
 - **Ping** has no socket on Windows that a user without administrator
   rights may open. `socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP)` of the layer
   is a loopback datagram socket, and an echo request sent on it goes out
@@ -174,9 +191,8 @@ that chose the hosted Linux path now choose it on Windows too.
 
 ## What is missing
 
-- **3D graphics.** `--gpu` is `none` on Windows: Direct3D and OpenGL
-  programs get the software paths only. The Vulkan renderer of the Linux
-  host presents through X11.
+- **DirectX of the stock installation is 6.1.** A game for DirectX 7 or
+  later needs its runtime installed in Windows 98, as on a real PC.
 - **MS-DOS programs** and DOS boxes: the DOSBox core is not built here.
 - **Saved states and game machines**, and the **seamless view**.
 - **Serial ports**, the hardware manager and the host devices service.
@@ -187,10 +203,22 @@ that chose the hosted Linux path now choose it on Windows too.
 - The test suites (`python neo98.py test`) and the sanitizer builds have
   not been run on Windows.
 
-## License of a Windows build
+## Licenses in a Windows build
 
-Unicorn is under the GPL version 2 only, so a Windows build that contains
-it is distributed under version 2, like the Mac app. shaderc, which the
-Vulkan renderer of the Linux host uses, is under Apache 2.0 and does not
-go together with that; a future 3D renderer for this host has to compile
-its shaders another way, or the host has to run without Unicorn.
+Building and running the host touches no license question. One comes up
+only for somebody who hands the built programs to others, and it is the
+one [BUILDING.md](BUILDING.md) describes for the other hosts:
+
+- Neo98 itself is GPL-2.0-or-later.
+- Unicorn (`libunicorn.dll`) is under the GPL version 2 only. The Windows
+  host contains it, like the Mac app and unlike the Linux package.
+- shaderc (`libshaderc_shared.dll`) is under Apache 2.0, which the Free
+  Software Foundation counts as compatible with version 3 of the GPL and
+  not with version 2. The Linux package ships it and is distributed under
+  version 3, which it can be because it has no Unicorn.
+
+The host works without shaderc: it is opened by name only when a program
+brings a Direct3D 8 or 9 shader, and without the file those programs alone
+do not draw. So a distributed Windows build can leave the file out or
+ship it; which of the two a distributor needs is a question for them and
+not something this page settles.

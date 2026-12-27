@@ -217,8 +217,9 @@ stays under version 2. Neo98's own license, GPL-2.0-or-later, allows both.
 ## Windows
 
 The Windows version is experimental. It is built with clang in the UCRT64
-environment of MSYS2 and runs x86 code in Unicorn; it has no 3D graphics,
-MS-DOS programs, saved states or seamless view yet.
+environment of MSYS2 and runs x86 code in Unicorn; 3D graphics use Vulkan
+as on Linux (`--gpu none` leaves them out). It has no MS-DOS programs,
+saved states or seamless view yet.
 
 ```sh
 python neo98.py setup --iso 'D:\ISOs\Windows 98 Second Edition.iso'

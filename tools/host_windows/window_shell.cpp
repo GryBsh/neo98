@@ -223,6 +223,45 @@ bool Attach(SDL_Window *sdl_window)
     shown_once = false;
     return true;
 }
+static HWND gpu_window = nullptr;
+bool GpuSurface(void *&module, void *&child)
+{
+    if (!window) return false;
+    const HINSTANCE instance = GetModuleHandleW(nullptr);
+    if (!gpu_window)
+    {
+        WNDCLASSW type{};
+        type.lpfnWndProc = DefWindowProcW;
+        type.hInstance = instance;
+        type.lpszClassName = L"Neo98GpuSurface";
+        type.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+        RegisterClassW(&type);
+        // Disabled: Windows gives the mouse of a disabled child to its parent.
+        gpu_window = CreateWindowExW(WS_EX_NOPARENTNOTIFY, type.lpszClassName, L"", WS_CHILD | WS_DISABLED, 0, 0, 1, 1,
+                                     window, nullptr, instance, nullptr);
+    }
+    module = instance;
+    child = gpu_window;
+    return gpu_window != nullptr;
+}
+void GpuShow(bool show, int &width, int &height)
+{
+    width = height = 0;
+    if (!gpu_window) return;
+    RECT inside{};
+    GetClientRect(window, &inside);
+    width = inside.right; height = inside.bottom;
+    const bool visible = IsWindowVisible(gpu_window) != 0;
+    if (!show)
+    {
+        if (visible) ShowWindow(gpu_window, SW_HIDE);
+        return;
+    }
+    RECT now{};
+    GetClientRect(gpu_window, &now);
+    if (now.right != width || now.bottom != height || !visible)
+        SetWindowPos(gpu_window, HWND_TOP, 0, 0, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
 void ShowMenu(bool show)
 {
     if (!window || !bar) return;

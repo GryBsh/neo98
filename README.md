@@ -170,7 +170,7 @@ python neo98.py setup --iso 'D:\ISOs\Windows 98 Second Edition.iso'
 python neo98.py run
 ```
 
-There is no download for Windows yet, and 3D graphics, MS-DOS programs, game machines and seamless mode are missing there.
+There is no download for Windows yet, and MS-DOS programs, game machines and seamless mode are missing there. 3D graphics use Vulkan, as on Linux.
 
 [docs/BUILDING.md](docs/BUILDING.md) has the details, including running Neo98 from the command line. [ARCHITECTURE.md](ARCHITECTURE.md) explains how Neo98 works inside, and [docs/ARM64-APPS.md](docs/ARM64-APPS.md) shows how to write native ARM64 programs for it.
 
