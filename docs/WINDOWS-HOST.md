@@ -58,19 +58,47 @@ running host is the quickest way to see where its time goes.
 ## Installing Windows 98
 
 Setup runs Windows 98 Setup once in QEMU, without a window, and copies the
-finished installation into the folder `build/win98-c`. It needs the
-[QEMU installer for Windows](https://www.qemu.org/download/#windows)
-(setup finds it in `C:\Program Files\qemu`) and four more packages:
+finished installation into the folder `build/win98-c`. Its tools come from
+MSYS2 like everything else:
 
 ```sh
-pacman -S --needed mingw-w64-ucrt-x86_64-mtools mingw-w64-ucrt-x86_64-cabextract \
-    mingw-w64-ucrt-x86_64-tesseract-ocr mingw-w64-ucrt-x86_64-tesseract-data-eng
+pacman -S --needed mingw-w64-ucrt-x86_64-qemu mingw-w64-ucrt-x86_64-mtools \
+    mingw-w64-ucrt-x86_64-cabextract mingw-w64-ucrt-x86_64-tesseract-ocr \
+    mingw-w64-ucrt-x86_64-tesseract-data-eng
 python neo98.py setup --iso 'D:\ISOs\Windows 98 Second Edition.iso'
 ```
 
 Setup asks for the product key with hidden input. It takes about 40
 minutes, most of it Windows Setup itself; the lines it prints say how far
 it is. The CD image may be on a network drive.
+
+The QEMU package of MSYS2 is large: it brings every machine QEMU emulates
+and about 90 packages, 1.8 GB installed. Setup uses one program of it. A
+QEMU from the [installer for Windows](https://www.qemu.org/download/#windows)
+in `C:\Program Files\qemu` is used when MSYS2 has none.
+
+### The setup toolkit
+
+`python tools/setup_toolkit.py` collects what setup needs into the folder
+`build/setup-toolkit`, 180 MB: `qemu-system-i386.exe` with the five firmware
+files it reads, mtools, cabextract, Tesseract with its English data and
+Python, each with every DLL it loads, and the license texts of MSYS2. The
+Mac and Linux releases carry the same folder, built from sources
+([BUILDING.md](BUILDING.md)); on Windows it is copied from MSYS2. Its last
+step starts every program with nothing but the folder and Windows on the
+`PATH`.
+
+Setup started with the Python of the toolkit uses the toolkit, so the
+folder and the source tree install Windows 98 on a PC without MSYS2 and
+without QEMU:
+
+```bat
+build\setup-toolkit\python\bin\python.exe tools\setup_win98.py --user ^
+    --iso "D:\ISOs\Windows 98 Second Edition.iso" --key-stdin
+```
+
+`--key-stdin` reads the product key from the first line of standard input.
+`NEO98_TOOLKIT` names a toolkit folder for any other Python.
 
 ## Running
 
@@ -197,7 +225,9 @@ that chose the hosted Linux path now choose it on Windows too.
 - **Saved states and game machines**, and the **seamless view**.
 - **Serial ports**, the hardware manager and the host devices service.
 - **An installer and updates.** There is no package; the host runs from
-  its build folder, and setup runs from the command line.
+  its build folder, and setup runs from the command line. The setup
+  toolkit is what a package would carry, but the host has no window yet
+  that asks for the CD image and the key and starts setup with it.
 - **Speed.** Everything runs in Unicorn. The first start of the desktop
   takes about half a minute on a current PC.
 - The test suites (`python neo98.py test`) and the sanitizer builds have

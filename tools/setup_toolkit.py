@@ -19,6 +19,9 @@ into drive C: (tools/setup_win98.py):
                            beyond the system, found through relative paths
     licenses/, manifest.json
 
+On Windows nothing is built: the tools, Python and every DLL they load are
+copied out of the MSYS2 folder the compiler is in (docs/WINDOWS-HOST.md).
+
 QEMU, mtools and cabextract are built from the sources pinned in
 tools/setup_toolkit.json; make_release_assets.py attaches those archives to a
 release. Build dependencies: a C compiler, make, ninja, pkg-config, glib and
@@ -32,6 +35,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -51,6 +55,9 @@ QEMU_FIRMWARE = ('bios-256k.bin', 'vgabios-cirrus.bin', 'vgabios-stdvga.bin', 'k
 LINUX_SYSTEM = ('linux-vdso', 'ld-linux', 'libc.so', 'libm.so', 'libdl.so', 'libpthread.so', 'librt.so',
                 'libresolv.so', 'libutil.so')
 MACOS = sys.platform == 'darwin'
+WINDOWS = sys.platform == 'win32'
+# The packages of MSYS2 the Windows toolkit is taken from.
+WINDOWS_PACKAGES = ('qemu', 'mtools', 'cabextract', 'tesseract-ocr', 'tesseract-data-eng')
 
 
 def jobs():
@@ -223,7 +230,89 @@ def macos_bundle(out):
                 run('codesign', '--force', '--sign', '-', binary)
 
 
+# --- Windows: the programs of MSYS2 and the DLLs their imports name ---------
+
+def windows_build(out):
+    """The toolkit out of MSYS2 UCRT64: QEMU, mtools, cabextract, tesseract
+    and Python as pacman installed them, with the DLLs they import beside
+    them (native_app.windows_dependencies), so that they start on a PC
+    without MSYS2."""
+    sys.path[:0] = [str(ROOT), str(ROOT / 'tools')]
+    import native_app
+    prefix = native_app.windows_prefix()
+    programs = ['qemu-system-i386', 'mtools', *MTOOLS_COMMANDS, 'cabextract', 'tesseract']
+    missing = [name for name in programs if not (prefix / 'bin' / (name + '.exe')).is_file()]
+    if missing or not (prefix / 'share/tessdata/eng.traineddata').is_file():
+        raise RuntimeError('Missing ' + (', '.join(missing) or 'eng.traineddata') + '. In MSYS2 UCRT64: pacman -S ' +
+                           ' '.join('mingw-w64-ucrt-x86_64-' + name for name in WINDOWS_PACKAGES))
+    staging = out.with_name(out.name + '.new')
+    shutil.rmtree(staging, ignore_errors=True)
+    for folder in ('bin', 'share/qemu', 'share/tessdata', 'licenses'):
+        (staging / folder).mkdir(parents=True)
+    for name in programs:
+        shutil.copy2(prefix / 'bin' / (name + '.exe'), staging / 'bin' / (name + '.exe'))
+    # QEMU imports SDL2.dll, which in MSYS2 is sdl2-compat: it opens SDL3.dll
+    # by name the moment it is loaded, and without it QEMU ends in a message
+    # box before it reads its command line. No import table names SDL3.
+    qemu = staging / 'bin/qemu-system-i386.exe'
+    opened = [path for path in native_app.windows_sdl()[2] if path.name != 'SDL2.dll']
+    native_app.beside(qemu, opened)
+    for name in programs:
+        native_app.windows_dependencies(staging / 'bin' / (name + '.exe'), opened if name == programs[0] else ())
+    windows_python(native_app, prefix, staging / 'python')
+    for name in QEMU_FIRMWARE:
+        shutil.copy2(prefix / 'share/qemu' / name, staging / 'share/qemu' / name)
+    shutil.copy2(prefix / 'share/tessdata/eng.traineddata', staging / 'share/tessdata/eng.traineddata')
+    for name in ('qemu', 'mtools', 'cabextract', 'tesseract-ocr', 'leptonica', 'python'):
+        if (prefix / 'share/licenses' / name).is_dir():
+            shutil.copytree(prefix / 'share/licenses' / name, staging / 'licenses' / name)
+    (staging / 'licenses/README.txt').write_text(
+        'QEMU: GPL-2.0, mtools: GPL-3.0-or-later, cabextract: GPL-3.0-or-later, tesseract and leptonica: '
+        'Apache-2.0 and BSD-2-Clause, Python: PSF-2.0. The DLLs in bin/ and python/bin/ are those of MSYS2 (https://packages.msys2.org) and keep '
+        'the licences of their projects; manifest.json names the packages.\n', encoding='utf-8')
+    listing = subprocess.run([str(prefix.parent / 'usr/bin/pacman'), '-Q',
+                              *('mingw-w64-ucrt-x86_64-' + name for name in (*WINDOWS_PACKAGES, 'python'))],
+                             capture_output=True, text=True).stdout
+    manifest = {'source': 'MSYS2 UCRT64', 'packages': dict(line.split()[:2] for line in listing.splitlines() if ' ' in line),
+                'files': sorted(p.name for p in (staging / 'bin').iterdir())}
+    (staging / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+    check(staging)
+    shutil.rmtree(out, ignore_errors=True)
+    staging.rename(out)
+    size = sum(p.stat().st_size for p in out.rglob('*') if p.is_file()) / 2**20
+    print(f'Setup toolkit: {out} ({size:.0f} MB, {len(manifest["files"])} files in bin)')
+    return out
+
+
+def windows_python(native_app, prefix, python):
+    """Python of MSYS2 in python/, which looks for its library in ../lib
+    from where python.exe is: the interpreter and the standard library
+    without Tk, IDLE, pip, tests and what pacman installed for other
+    programs. The DLLs its extension modules import lie beside python.exe,
+    where Windows looks for them first."""
+    stdlib = next(p for p in (prefix / 'lib').glob('python3.*') if (p / 'os.py').is_file())
+    skip = shutil.ignore_patterns('site-packages', 'test', 'idlelib', 'tkinter', 'turtledemo', 'ensurepip', 'lib2to3',
+                                  'pydoc_data', 'turtle.py', 'config-3.*', '__pycache__', '_tkinter*', 'Tools',
+                                  'EXTERNALLY-MANAGED', '*.a')
+    shutil.copytree(stdlib, python / 'lib' / stdlib.name, ignore=skip)
+    (python / 'lib' / stdlib.name / 'site-packages').mkdir()
+    (python / 'bin').mkdir()
+    interpreter = python / 'bin/python.exe'
+    shutil.copy2(prefix / 'bin/python.exe', interpreter)
+    shutil.copy2(prefix / 'bin/python.exe', python / 'bin/python3.exe')
+    opened = set()
+    for module in (python / 'lib' / stdlib.name / 'lib-dynload').iterdir():
+        listing = subprocess.run(['llvm-objdump', '-p', str(module)], env=native_app.neo98.tool_environment(),
+                                 capture_output=True, text=True, check=True).stdout
+        opened.update(prefix / 'bin' / name for name in re.findall(r'DLL Name: (\S+)', listing)
+                      if (prefix / 'bin' / name).is_file())
+    native_app.beside(interpreter, sorted(opened))
+    native_app.windows_dependencies(interpreter, sorted(opened))
+
+
 def build(out=OUT):
+    if WINDOWS:
+        return windows_build(out)
     staging = out.with_name(out.name + '.new')
     shutil.rmtree(staging, ignore_errors=True)
     for folder in ('bin', 'share/qemu', 'share/tessdata', 'licenses'):
@@ -304,6 +393,17 @@ def trim_python(python):
 
 def clean_env(toolkit):
     """What the packaged app gives the tools: no developer paths at all."""
+    if WINDOWS:
+        # What Windows gives every program, and no folder of MSYS2. Without
+        # SystemDrive and ProgramData the shell of Windows makes a folder
+        # named %SystemDrive% where the program was started.
+        system = Path(os.environ.get('SystemRoot', r'C:\Windows'))
+        keep = ('SystemRoot', 'SystemDrive', 'windir', 'ProgramData', 'ALLUSERSPROFILE', 'USERPROFILE', 'APPDATA',
+                'LOCALAPPDATA', 'TEMP', 'TMP', 'ComSpec', 'PATHEXT')
+        return {**{name: os.environ[name] for name in keep if name in os.environ},
+                'PATH': os.pathsep.join([str(toolkit / 'bin'), str(toolkit / 'python/bin'), str(system / 'System32'),
+                                         str(system)]),
+                'TESSDATA_PREFIX': str(toolkit / 'share/tessdata'), 'LC_ALL': 'C', 'PYTHONDONTWRITEBYTECODE': '1'}
     return {'PATH': f'{toolkit}/bin:{toolkit}/python/bin:/usr/bin:/bin', 'HOME': os.environ.get('HOME', '/tmp'),
             'TESSDATA_PREFIX': str(toolkit / 'share/tessdata'), 'LC_ALL': 'C', 'PYTHONDONTWRITEBYTECODE': '1'}
 
@@ -319,13 +419,24 @@ def check(toolkit):
                 [toolkit / 'bin/tesseract', '--list-langs'], [toolkit / 'python/bin/python3', '-c',
                                                              'import ssl, zlib, json, hashlib, zipfile, tarfile, socket, concurrent.futures, '
                                                              'ctypes, fcntl, plistlib, urllib.request; print("python ok")']]
+    if WINDOWS:
+        # Windows has no fcntl. QEMU also has to get as far as its machines,
+        # not only to its version: that is past the DLLs it opens by name.
+        commands = [[str(c[0]) + '.exe', *c[1:]] for c in commands[:-1]]
+        commands.append([str(toolkit / 'python/bin/python.exe'), '-I', '-c',
+                         'import ssl, zlib, bz2, lzma, json, hashlib, zipfile, tarfile, socket, sqlite3, '
+                         'concurrent.futures, ctypes, plistlib, urllib.request, sys; '
+                         'print("python ok", sys.version.split()[0], sys.prefix)'])
+        commands.append([str(toolkit / 'bin/qemu-system-i386.exe'), '-M', 'pc', '-accel', 'tcg', '-vga', 'cirrus',
+                         '-display', 'none', '-nic', 'none', '-S', '-monitor', 'none', '-serial', 'none',
+                         '-device', 'isa-debug-exit', '-no-shutdown', '-machine', 'help'])
     for command in commands:
         result = subprocess.run(list(map(str, command)), capture_output=True, text=True, env=env)
         text = (result.stdout + result.stderr).strip().splitlines()
         if result.returncode != 0 or (command[1] == '--list-langs' and 'eng' not in result.stdout):
             raise RuntimeError(f'{Path(command[0]).name} does not run from the toolkit: {" ".join(text[-3:])}')
         print(f'  ok  {Path(command[0]).name}: {text[0] if text else ""}')
-    if not MACOS:
+    if not MACOS and not WINDOWS:
         for binary in [*(toolkit / 'bin').iterdir(), *(toolkit / 'lib').iterdir()]:
             if binary.is_symlink() or not is_elf(binary):
                 continue

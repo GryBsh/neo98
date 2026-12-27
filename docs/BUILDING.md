@@ -255,7 +255,9 @@ with every library they need. With it a downloaded release installs Windows
 from an ISO without Homebrew, apt or the Xcode tools. Building the toolkit
 needs `ninja`, `pkg-config`, GLib, pixman and Tesseract (macOS: `brew install
 ninja pkg-config glib pixman tesseract`; Ubuntu: `sudo apt install ninja-build
-pkg-config libglib2.0-dev libpixman-1-dev tesseract-ocr patchelf`).
+pkg-config libglib2.0-dev libpixman-1-dev tesseract-ocr patchelf`). On
+Windows the same command builds nothing: it copies the programs and their
+DLLs out of MSYS2 ([WINDOWS-HOST.md](WINDOWS-HOST.md)).
 
 For a Linux release, run `python3 tools/make_release_assets.py --no-sources`,
 or `python3 tools/linux_app.py --release` for the package alone. Both release

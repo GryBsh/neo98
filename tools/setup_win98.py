@@ -1074,8 +1074,12 @@ TOOL_DIRECTORIES = ("/opt/homebrew/bin", "/usr/local/bin")
 
 
 def toolkit():
-    """The setup toolkit a release carries (tools/setup_toolkit.py), or None."""
+    """The setup toolkit a release carries (tools/setup_toolkit.py), or None.
+    Started with the Python of a toolkit, setup uses that toolkit."""
     path = os.environ.get("NEO98_TOOLKIT")
+    if not path and sys.platform == "win32":
+        own = Path(sys.executable).resolve().parents[2]
+        path = str(own) if (own / "bin/qemu-system-i386.exe").is_file() and (own / "python").is_dir() else None
     return Path(path) if path and (Path(path) / "bin").is_dir() else None
 
 
@@ -1090,8 +1094,15 @@ def use_toolkit():
 
 
 def use_windows_qemu():
-    """The QEMU installer for Windows does not put its folder on the PATH."""
-    if sys.platform != "win32" or shutil.which("qemu-system-i386"):
+    """The tools of MSYS2 lie beside its Python, also when setup was not
+    started from an MSYS2 shell. A QEMU of the installer for Windows, which
+    does not put its folder on the PATH, is taken when MSYS2 has none."""
+    if sys.platform != "win32":
+        return
+    beside = Path(sys.executable).resolve().parent
+    if (beside / "mcopy.exe").is_file() and str(beside).lower() not in os.environ.get("PATH", "").lower().split(os.pathsep):
+        os.environ["PATH"] = os.pathsep.join([os.environ.get("PATH", ""), str(beside)])
+    if shutil.which("qemu-system-i386"):
         return
     for root in (os.environ.get("ProgramFiles"), os.environ.get("ProgramW6432")):
         if root and (Path(root) / "qemu/qemu-system-i386.exe").is_file():
@@ -1099,7 +1110,7 @@ def use_windows_qemu():
             return
 TOOLS = ("qemu-system-i386", "mformat", "mcopy", "mdel", "mmd", "mdir", "cabextract", "tesseract")
 BREW_LINE = "brew install qemu mtools cabextract tesseract"
-WINDOWS_LINE = ("QEMU for Windows, and in MSYS2 UCRT64: pacman -S mingw-w64-ucrt-x86_64-mtools "
+WINDOWS_LINE = ("in MSYS2 UCRT64: pacman -S mingw-w64-ucrt-x86_64-qemu mingw-w64-ucrt-x86_64-mtools "
                 "mingw-w64-ucrt-x86_64-cabextract mingw-w64-ucrt-x86_64-tesseract-ocr "
                 "mingw-w64-ucrt-x86_64-tesseract-data-eng")
 
