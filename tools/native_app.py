@@ -165,6 +165,38 @@ def engine_runtime(binary, library):
         temporary = target.parent / f'.{os.getpid()}.libunicorn.dll'
         shutil.copyfile(source, temporary)
         os.replace(temporary, target)
+    windows_dependencies(binary)
+
+
+def windows_prefix():
+    """The folder of MSYS2 the compiler is in, e.g. C:/msys64/ucrt64."""
+    compiler = shutil.which('clang++', path=neo98.tool_environment()['PATH'])
+    return Path(compiler).resolve().parent.parent
+
+
+def windows_dependencies(binary, loaded=()):
+    """Put every DLL of MSYS2 beside `binary` that it needs to start outside
+    an MSYS2 shell: what the program imports, what `loaded` (DLLs beside it
+    that are opened by name while it runs) import, and what those import in
+    turn. Unicorn is built with gcc and brings libgcc_s_seh-1.dll and
+    libwinpthread-1.dll along. A DLL of Windows is in no folder of MSYS2 and
+    stays where it is. The Unicorn beside the program is Neo98's own build,
+    never the one MSYS2 has under the same name."""
+    environment = neo98.tool_environment()
+    folder, source = Path(binary).parent, windows_prefix() / 'bin'
+    pending, seen = [Path(binary), *(folder / Path(name).name for name in loaded)], set()
+    while pending:
+        file = pending.pop()
+        if file.name.lower() in seen:
+            continue
+        seen.add(file.name.lower())
+        listing = subprocess.run(['llvm-objdump', '-p', str(file)], env=environment, capture_output=True,
+                                 text=True, check=True).stdout
+        for name in re.findall(r'DLL Name: (\S+)', listing):
+            if name.lower() != 'libunicorn.dll' and (source / name).is_file():
+                beside(binary, [source / name])
+            if (folder / name).is_file():
+                pending.append(folder / name)
 
 
 def windows_sdl():
@@ -173,8 +205,7 @@ def windows_sdl():
     is a shell script and names MSYS paths, so the files are taken from the
     folder of the compiler. SDL2 there is sdl2-compat, which loads SDL3, and
     SDL3 loads iconv."""
-    compiler = shutil.which('clang++', path=neo98.tool_environment()['PATH'])
-    prefix = Path(compiler).resolve().parent.parent
+    prefix = windows_prefix()
     include, library = prefix / 'include/SDL2', prefix / 'lib/libSDL2.dll.a'
     runtime = [prefix / 'bin' / name for name in ('SDL2.dll', 'SDL3.dll', 'libiconv-2.dll')]
     runtime = [path for path in runtime if path.is_file()]
@@ -212,6 +243,7 @@ def build_windows_host(name, replaced, sanitized):
     binary = build_fast('neo98_windows.cpp', name, compile_flags=cflags, link_flags=[str(library), '-mwindows', '-lole32', '-luuid'],
                         extra_inputs=shell, replaced=replaced)
     beside(binary, runtime)
+    windows_dependencies(binary, runtime)
     return binary
 
 

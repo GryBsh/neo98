@@ -53,6 +53,9 @@ struct State
 // The program has no console of its own (-mwindows). Started from a terminal
 // that did not redirect its output, it writes into that terminal.
 void Console();
+// Why the host does not start: a line on the terminal, and a message box
+// when there is no terminal to read it on (a start from Explorer).
+void Failure(const char *message);
 // Gives the window its menu bar; false where the window is not a Win32 one
 // (SDL's dummy driver), which leaves the host without a menu.
 bool Attach(SDL_Window *window);

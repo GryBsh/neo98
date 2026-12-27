@@ -35,7 +35,12 @@ namespace LinuxHost
 struct Options
 {
     std::string exe = "C:\\WINDOWS\\EXPLORER.EXE", command, font, screenshot, game_machine, load_state;
+#ifdef _WIN32
+    // Beside the Win98 folder, wherever the host was started from.
+    std::string reports = HostVolume::BuildFolder() + "/crash-reports", printer = HostVolume::BuildFolder() + "/print-output";
+#else
     std::string reports = "build/crash-reports", printer = "build/print-output";
+#endif
     std::string open_host, program_action, net_listen = "127.0.0.1";
     // --directory PATH: the guest directory the program starts in, as on
     // macOS; without it a program starts in its own folder.
@@ -302,6 +307,11 @@ class Session
                     { forwarded = true; return false; }
                 }
                 if (lock == HostSingle::Result::Running) fprintf(stderr, "Drive C: is already in use by process %ld.\n", owner);
+#ifdef _WIN32
+                else if (struct stat info; stat(drive, &info))
+                    fprintf(stderr, "There is no Windows 98 folder at %s. Install Windows 98 first (python neo98.py setup --iso ...),\n"
+                                    "or name its folder with --drive-c or NEO98_WIN98_ROOT.\n", drive);
+#endif
                 else fprintf(stderr, "Could not lock drive C: %s\n", drive);
                 return false;
             }

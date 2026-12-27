@@ -41,9 +41,13 @@ virtual environment is made on Windows.
 
 The first build fetches the pinned Unicorn 2.1.4, applies Neo98's patches
 and builds `libunicorn.dll` with gcc, CMake and Ninja; everything else is
-compiled with clang and linked with lld. `libunicorn.dll`, `SDL2.dll`,
-`SDL3.dll` and `libiconv-2.dll` are copied beside the two programs, which
-need nothing else from MSYS2 to start.
+compiled with clang and linked with lld. The build puts every DLL of MSYS2
+that the two programs load beside them: `libunicorn.dll`, `SDL2.dll`,
+`SDL3.dll`, `libiconv-2.dll`, and the `libgcc_s_seh-1.dll` and
+`libwinpthread-1.dll` of the gcc that built Unicorn. It follows the imports
+of each file to find them (`windows_dependencies` in `tools/native_app.py`),
+so the programs start from Explorer or a plain command prompt, without
+MSYS2 on the `PATH`.
 
 `mingw-w64-ucrt-x86_64-gdb` is optional. `gdb -batch -p PID -ex bt` on a
 running host is the quickest way to see where its time goes.
@@ -73,7 +77,7 @@ python neo98.py run --exe 'C:\WINDOWS\NOTEPAD.EXE'
 python neo98.py cli --exe 'C:\WINDOWS\ROUTE.EXE' --command-line 'ROUTE PRINT'
 ```
 
-or the programs themselves, from the folder that contains `build`:
+or the programs themselves, from any folder or from Explorer:
 
 ```sh
 build/native-app/neo98-host.exe --exe 'C:\WINDOWS\EXPLORER.EXE'
@@ -91,7 +95,12 @@ from F: on. An `.iso` or `.cue` is put into the CD-ROM drive instead.
 options are separate.
 
 Drive C: is the folder `build\win98-c` unless `--drive-c` or
-`NEO98_WIN98_ROOT` names another one. A second start on the same drive C:
+`NEO98_WIN98_ROOT` names another one. The programs look for it in the
+current folder first and then beside their own folder
+(`build\native-app\..\win98-c`), so they also start from Explorer, a
+shortcut or `build\native-app` itself. Without a Windows 98 folder the
+host says so, in a message box when it has no terminal. Without a program
+named, both start the Windows 98 desktop. A second start on the same drive C:
 does not open a second machine: it hands its program to the running one
 and exits.
 
@@ -145,7 +154,7 @@ that chose the hosted Linux path now choose it on Windows too.
   of a router (`PING -i`, `TRACERT`), comes back as a datagram with its IP
   header.
 - **The build** (`tools/native_app.py`, `tools/native_build.py`) passes a
-  response file to the linker, links statically except for the four DLLs
+  response file to the linker, links statically except for the DLLs
   above, and compiles the icon and the manifest
   (`tools/host_windows/neo98.manifest`) into both programs with
   `llvm-windres`. `tools/windows_host.py` gives the Python tools what

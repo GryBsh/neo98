@@ -2505,10 +2505,38 @@ inline std::string LeafLabel(const char *path)
 }
 // The Win98 folder `python3 neo98.py setup` creates once is drive C:
 // (README.md); NEO98_WIN98_ROOT names another one.
+#ifdef _WIN32
+// The folder `build`. The hosts of Windows are also started from Explorer,
+// a shortcut or their own folder, so without build/win98-c in the current
+// folder it is the one the program lies in a folder of (build/native-app).
+inline const std::string &BuildFolder()
+{
+    static const std::string folder = [] {
+        struct stat info;
+        if (!stat("build/win98-c", &info)) return std::string("build");
+        char program[PATH_MAX];
+        const auto length = readlink("/proc/self/exe", program, sizeof program - 1);
+        std::string path(program, length > 0 ? size_t(length) : 0);
+        for (int i = 0; i < 2; ++i)
+        {
+            const auto slash = path.find_last_of("/\\");
+            path.erase(slash == std::string::npos ? 0 : slash);
+        }
+        return !path.empty() && !stat((path + "/win98-c").c_str(), &info) ? path : std::string("build");
+    }();
+    return folder;
+}
+#endif
 inline const char *DefaultDriveC()
 {
     const char *root = getenv("NEO98_WIN98_ROOT");
-    return root && *root ? root : "build/win98-c";
+    if (root && *root) return root;
+#ifdef _WIN32
+    static const std::string folder = BuildFolder() + "/win98-c";
+    return folder.c_str();
+#else
+    return "build/win98-c";
+#endif
 }
 // Whether two paths name the same directory.
 inline bool SameDirectory(const char *a, const char *b)

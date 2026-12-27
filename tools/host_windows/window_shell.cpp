@@ -166,6 +166,7 @@ HGLOBAL Block(const void *bytes, size_t count, size_t zeros)
 }
 }
 
+static bool terminal = false; // somebody reads what the host prints
 void Console()
 {
     const auto usable = [](DWORD which) {
@@ -173,7 +174,9 @@ void Console()
         return handle && handle != INVALID_HANDLE_VALUE && GetFileType(handle) != FILE_TYPE_UNKNOWN;
     };
     const bool output = usable(STD_OUTPUT_HANDLE), error = usable(STD_ERROR_HANDLE);
+    terminal = output || error;
     if ((output && error) || !AttachConsole(ATTACH_PARENT_PROCESS)) return;
+    terminal = true;
     if (!output) freopen("CONOUT$", "w", stdout);
     if (!error) freopen("CONOUT$", "w", stderr);
 }
@@ -258,6 +261,11 @@ bool Perform(const char *name, const char *path)
     for (const auto &item : items)
         if (name && !strcmp(name, item.name)) return Command(item.id, path && *path ? path : nullptr);
     return false;
+}
+void Failure(const char *message)
+{
+    fprintf(stderr, "%s\n", message);
+    if (!terminal) MessageBoxW(window, Wide(message).c_str(), L"Neo98", MB_OK | MB_ICONERROR);
 }
 void Notice(const char *title, const char *message)
 {

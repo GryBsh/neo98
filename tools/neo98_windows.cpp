@@ -241,6 +241,19 @@ int main(int argc, char **argv)
         X86::Application::SetDosModeBoot(true);
         printf("NEO98 HOST MS-DOS mode: %s\n", options.exe.c_str());
     }
+    // Started from Explorer, nobody sees what the session prints.
+    {
+        const auto named = HostVolume::Scan(argc, argv);
+        bool tree = false;
+        for (int i = 1; i < argc; ++i) tree |= !strcmp(argv[i], "--system-tree");
+        if (!named.drive_c && !named.ram && !tree && !IsDirectory(HostVolume::DefaultDriveC()))
+        {
+            WindowShell::Failure((std::string("There is no Windows 98 folder at ") + HostVolume::DefaultDriveC() +
+                                  ".\n\nInstall Windows 98 first (python neo98.py setup --iso ...), or name its folder with "
+                                  "--drive-c or NEO98_WIN98_ROOT. docs/WINDOWS-HOST.md has the steps.").c_str());
+            return 1;
+        }
+    }
     static LinuxHost::Session session(argc, argv, options);
     struct SessionCleanup { ~SessionCleanup() { session.Stop(); } } session_cleanup;
     static SessionEnd session_end;
@@ -250,7 +263,11 @@ int main(int argc, char **argv)
     X86::Application::SetGpuBackend(HostGpu::Install());
     const auto mounted = HostVolume::Scan(argc, argv);
     if (mounted.drive_c) printf("NEO98 HOST drive C: %s\n", mounted.drive_c);
-    if (!session.Start(true)) return session.forwarded ? 0 : 1;
+    if (!session.Start(true))
+    {
+        if (!session.forwarded) WindowShell::Failure("Neo98 could not start. Start neo98-host.exe from a terminal to read why.");
+        return session.forwarded ? 0 : 1;
+    }
     const bool windows_start = options.command.empty() && !strcasecmp(options.exe.c_str(), "C:\\WINDOWS\\EXPLORER.EXE");
     if (windows_start && !X86::Application::DosModeBoot()) session.app->PlayStartupSound();
 
