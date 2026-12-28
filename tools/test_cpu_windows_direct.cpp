@@ -375,6 +375,32 @@ void Slices()
     CHECK(Register(*cpu, Reg::Eip) >= Code && Register(*cpu, Reg::Eip) < Code + 3);
     delete cpu;
 }
+// The tick of the watchdog that arrives while Windows is at work on a fault
+// or a single step of the guest: Windows reports it with the registers the
+// watchdog set, and the engine has to take it for the guest's all the same.
+void KickedFaults()
+{
+    Seen seen;
+    Cpu *cpu = Machine(seen, true);
+    Asm access, count;
+    access.load_eax(0x00900010).jmp(Gates);
+    count.raw({0x40, 0x40, 0x40, 0x40, 0x40, 0x40}).jmp(Gates);
+    unsigned runs = 0, wrong = 0;
+    const auto began = std::chrono::steady_clock::now();
+    while (std::chrono::steady_clock::now() - began < std::chrono::milliseconds(300))
+    {
+        seen.faults.clear();
+        seen.fault_kinds.clear();
+        ++runs;
+        if (Go(*cpu, access) != CpuError::ReadUnmapped || seen.faults.size() != 1 || seen.faults[0] != 0x00900010 ||
+            Register(*cpu, Reg::Eip) != Code)
+            ++wrong;
+        OK(cpu->Set(Reg::Eax, 0));
+        if (Go(*cpu, count, 0, 3) || Register(*cpu, Reg::Eax) != 3 || Register(*cpu, Reg::Eip) != Code + 3) ++wrong;
+    }
+    CHECK(runs > 100 && !wrong);
+    delete cpu;
+}
 void Turns()
 {
     Seen seen[2];
@@ -446,6 +472,52 @@ void Turns()
     delete cpu[1];
     CHECK(WindowsSharedMemory::Free(block));
 }
+// A block of the host that goes, and another one that comes to the same
+// address: the guest reads the new one. Windows gives the number of a closed
+// handle to the next one, so the engine cannot tell the blocks apart by it.
+void Blocks()
+{
+    Seen seen;
+    Cpu *cpu = Machine(seen, true);
+    Asm read;
+    read.load_eax(0x80000000).jmp(Gates);
+    for (unsigned round = 0; round < 8; ++round)
+    {
+        auto *block = static_cast<unsigned *>(WindowsSharedMemory::Allocate(0x1000));
+        CHECK(block != nullptr);
+        block[0] = 0x5000 + round;
+        OK(cpu->MapHost(0x80000000, 0x1000, Prot::Read | Prot::Write, block));
+        OK(Go(*cpu, read));
+        CHECK(Register(*cpu, Reg::Eax) == 0x5000 + round);
+        OK(cpu->Unmap(0x80000000, 0x1000));
+        CHECK(WindowsSharedMemory::Free(block));
+    }
+    delete cpu;
+}
+// The guest's own code selector in DS, as a scanner of AntiVir has it to read
+// the memory of DOS: the processor holds the code selector of Windows there,
+// the registers of the guest name its own, and the next entry keeps it.
+void Segments()
+{
+    Seen seen;
+    Cpu *cpu = Machine(seen, true);
+    const unsigned value = 0x600d;
+    OK(cpu->Write(Data + 0x80, &value, 4));
+    Asm code_in_ds;
+    code_in_ds.raw({0x0e, 0x1f}).jmp(Gates); // push cs; pop ds
+    OK(Go(*cpu, code_in_ds));
+    CHECK(Register(*cpu, Reg::Ds) == 0x08 && Register(*cpu, Reg::Es) == 0x10);
+    Asm read;
+    read.load_eax(Data + 0x80).raw({0x8c, 0xd9}).jmp(Gates); // mov ecx, ds
+    OK(Go(*cpu, read));
+    CHECK(Register(*cpu, Reg::Eax) == 0x600d && Register(*cpu, Reg::Ds) == 0x08 &&
+          cpu->GuestSelector(Register(*cpu, Reg::Ecx) & 0xffff) == 0x08 && cpu->GuestSelector(0x2b) == 0x10);
+    Asm stack_in_ds;
+    stack_in_ds.raw({0x16, 0x1f}).jmp(Gates); // push ss; pop ds
+    OK(Go(*cpu, stack_in_ds));
+    CHECK(Register(*cpu, Reg::Ds) == 0x10);
+    delete cpu;
+}
 // 16-bit code of a 32-bit process runs on the second engine of the pair,
 // over the same bytes.
 void Pair()
@@ -507,7 +579,10 @@ int main()
     Basics(true);
     Faults();
     Slices();
+    KickedFaults();
     Turns();
+    Blocks();
+    Segments();
     Pair();
     if (failures)
     {

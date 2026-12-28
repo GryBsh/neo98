@@ -17,6 +17,8 @@
 #define F_GUEST_FS 144
 #define F_EVENT 152
 #define F_HOST_GS 160
+#define F_GUEST_DS 192
+#define F_GUEST_ES 200
 #define F_HOST_FP 256
 #define F_GUEST_FP 768
 
@@ -45,25 +47,26 @@ neo98_windirect_enter:
     mov [r12 + F_HOST_FS], rax
     rdgsbase rax
     mov [r12 + F_HOST_GS], rax
-    // Flat data segments for the guest. They are 2Bh already unless a guest
-    // left something else behind.
-    mov eax, ds
-    cmp ax, 0x2b
-    je 1f
-    mov eax, 0x2b
-    mov ds, eax
-1:  mov eax, es
-    cmp ax, 0x2b
-    je 2f
-    mov eax, 0x2b
-    mov es, eax
-2:  fxrstor [r12 + F_GUEST_FP]
+    fxrstor [r12 + F_GUEST_FP]
 // The exception handler continues here after a fault it settled itself: the
 // registers of the guest are in the frame, its floating point state is the
 // processor's already, and RSP is the host's stack of this run.
     .globl neo98_windirect_resume
 neo98_windirect_resume:
-    mov rax, [r12 + F_GUEST_FS]
+    // The data segments of the guest: the flat one of Windows (2Bh), or its
+    // code segment (23h) where the guest has its own code selector there.
+    // They are mostly what the frame asks for already.
+    mov eax, [r12 + F_GUEST_DS]
+    mov ecx, ds
+    cmp ax, cx
+    je 1f
+    mov ds, eax
+1:  mov eax, [r12 + F_GUEST_ES]
+    mov ecx, es
+    cmp ax, cx
+    je 2f
+    mov es, eax
+2:  mov rax, [r12 + F_GUEST_FS]
     wrfsbase rax
     push 0x2b
     push qword ptr [r12 + F_GPR + 32]
@@ -102,6 +105,12 @@ neo98_windirect_gate:
 // stack of this run.
     .globl neo98_windirect_finish
 neo98_windirect_finish:
+    // What the guest left in DS and ES. Windows does not tell: its context
+    // names 2Bh for both whatever they hold.
+    mov eax, ds
+    mov [r12 + F_GUEST_DS], rax
+    mov eax, es
+    mov [r12 + F_GUEST_ES], rax
     fxsave [r12 + F_GUEST_FP]
     mov rax, [r12 + F_HOST_GS]
     wrgsbase rax

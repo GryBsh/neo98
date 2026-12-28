@@ -173,6 +173,26 @@ bool Application::GuestFault(unsigned code)
     // fiber, exactly as the RaiseException entry does.
     if (!threads[current_thread].fiber || !threads[current_thread].fiber->Active())
         return false;
+    // The native engine has no block hook (Slice), so a handler that left
+    // through a non-local jump is noticed at the next gate the guest reaches
+    // (Gate) or here, at its next fault. Delivered now, the fault would nest
+    // this round in the frame of the one before, and a loop of such rounds
+    // counts below as one instruction that faults again and again. The
+    // abandoned frames end first; the instruction then faults once more, from
+    // the outer frame.
+    if (code && cpu->Backend() == CpuBackend::Native && ExceptionState().handler_frames &&
+        ExceptionState().abandon_from == ~0u)
+    {
+        const unsigned esp = Register(Reg::Esp);
+        unsigned left = ExceptionState().handler_frames;
+        while (left && esp > ExceptionState().handler_frame[left - 1])
+            --left;
+        if (left != ExceptionState().handler_frames)
+        {
+            ExceptionState().abandon_from = left;
+            return true;
+        }
+    }
     if (!code && pending_exception.valid)
     {
         const unsigned raised = pending_exception.code;

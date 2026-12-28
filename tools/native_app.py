@@ -88,6 +88,13 @@ def windows_x64():
     return sys.platform == 'win32' and platform.machine().lower() in ('amd64', 'x86_64')
 
 
+def direct_cpu():
+    """Whether guest code runs on the processor itself: always on Linux x64,
+    on Windows x64 with NEO98_CPU=native (tools/host_windows/direct_cpu.cpp).
+    The host then sees none of what the guest does between two gates."""
+    return native_x64() or (windows_x64() and os.environ.get('NEO98_CPU') == 'native')
+
+
 def executable(name):
     """The file name of a runner: Windows starts only what ends in .exe."""
     return name + '.exe' if sys.platform == 'win32' else name
@@ -608,9 +615,10 @@ def fex_objects(flags, cache):
 
 def test_engines():
     """The x86 engines a test runs its checks on, one after the other: FEX
-    and Unicorn on macOS, the native CPU on Linux x64, Unicorn elsewhere. The
-    names are values of NEO98_CPU (src/x86_cpu.cpp, ProcessCpuBackend)."""
-    if native_x64():
+    and Unicorn on macOS, the native CPU on Linux x64 and where NEO98_CPU
+    asks for it on Windows x64, Unicorn elsewhere. The names are values of
+    NEO98_CPU (src/x86_cpu.cpp, ProcessCpuBackend)."""
+    if direct_cpu():
         return ('native',)
     if sys.platform == 'darwin':
         return ('fex', 'unicorn')

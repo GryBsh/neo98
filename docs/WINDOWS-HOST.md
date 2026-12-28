@@ -222,7 +222,10 @@ that chose the hosted Linux path now choose it on Windows too.
 `NEO98_CPU=native` runs the 32-bit code of the guest on the processor of the
 PC itself instead of in Unicorn (`tools/host_windows/direct_cpu.cpp`, behind
 `X86::Cpu` like the direct engine of the Linux host). It is off without the
-variable, and an experiment: the tests with Windows 98 have not run on it.
+variable. Of the 452 tests that need Windows 98, 367 pass on it in a pass
+with three at a time, against 366 on Unicorn; the tests that differ pass on
+both when they run alone. `neo98-cli.exe` has to be built again for it
+(`python neo98.py build-cli`): the tests use the one that is there.
 
 - **How.** 64-bit Windows keeps a 32-bit code segment for its own 32-bit
   programs (selector 23h). The host enters guest code there with `IRETQ`,
@@ -239,7 +242,10 @@ variable, and an experiment: the tests with Windows 98 have not run on it.
   by `WRFSBASE`. Windows puts its own base back when it switches threads;
   the next access of the guest then faults, and the handler restores it.
 - **Time slices and stops** come from a second thread that suspends the
-  guest's every 2 ms.
+  guest's every 2 ms and sends it back into the host. Windows suspends a
+  thread inside its kernel too, in the middle of its work on a fault of
+  the guest; it then reports the fault with the registers the second
+  thread set, and the handler takes it for the guest's by that.
 - **16-bit code** cannot run this way: 64-bit Windows gives a program no
   way to make segments. It stays in Unicorn, which shares the memory
   (`src/x86_cpu_dual.cpp`, the pair the Mac uses with FEXCore), so the
@@ -276,7 +282,8 @@ Limits:
 - No saved states, no 3DNow!.
 
 `NEO98_NATIVE_STATS=1` prints for each process how often the guest was
-entered, how many gates and faults it took and how often FS was restored.
+entered, how many gates and faults it took, how often FS was restored and
+how many faults arrived after a time slice had taken the thread away.
 `python tools/test_cpu_windows_direct.py` tests the engine by itself,
 without Windows 98.
 

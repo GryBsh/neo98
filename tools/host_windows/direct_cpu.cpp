@@ -88,13 +88,19 @@ struct alignas(64) DirectFrame
     uint64_t host_sp, host_fs, guest_fs, event, host_gs;
     // The exception the handler saw (event 2).
     uint64_t code, info0, info1;
-    uint64_t unused1[8];
+    // The selectors in DS and ES, the processor's own: what the guest gets
+    // at the entry and what it left there. The bridge reads them from the
+    // processor: the context Windows hands out names the flat data selector
+    // whatever the registers hold.
+    uint64_t guest_ds, guest_es;
+    uint64_t unused1[6];
     unsigned char host_fp[512];
     unsigned char guest_fp[512];
 };
 static_assert(offsetof(DirectFrame, ip) == 64 && offsetof(DirectFrame, gate) == 80 &&
               offsetof(DirectFrame, host_sp) == 128 && offsetof(DirectFrame, guest_fs) == 144 &&
               offsetof(DirectFrame, event) == 152 && offsetof(DirectFrame, host_gs) == 160 &&
+              offsetof(DirectFrame, guest_ds) == 192 && offsetof(DirectFrame, guest_es) == 200 &&
               offsetof(DirectFrame, host_fp) == 256 && offsetof(DirectFrame, guest_fp) == 768,
               "direct_bridge.S");
 extern "C" void neo98_windirect_enter(DirectFrame *);
@@ -198,7 +204,7 @@ struct DirectArena
     std::atomic<unsigned> open_runs{0};
     std::atomic<bool> late_tick{false};
     std::atomic<uint64_t> entries{0};
-    uint64_t repairs = 0;
+    uint64_t repairs = 0, kicked_faults = 0;
 
     bool Reserve()
     {
@@ -323,23 +329,52 @@ DirectArena arena;
 LONG CALLBACK DirectArena::Handler(EXCEPTION_POINTERS *exception)
 {
     CONTEXT &context = *exception->ContextRecord;
-    if (context.SegCs != 0x23) return EXCEPTION_CONTINUE_SEARCH;
     DirectFrame *frame = arena.live.load(std::memory_order_relaxed);
-    if (!frame || GetCurrentThreadId() != arena.thread_id) return EXCEPTION_CONTINUE_SEARCH;
     const EXCEPTION_RECORD &record = *exception->ExceptionRecord;
-    const DWORD64 *registers = &context.Rax; // RAX RCX RDX RBX RSP RBP RSI RDI
-    for (unsigned i = 0; i < 8; ++i) frame->gpr[i] = uint32_t(registers[i]);
-    frame->ip = uint32_t(context.Rip);
-    frame->flags = context.EFlags;
-    context.SegCs = 0x33;
-    context.Rsp = frame->host_sp;
-    context.R12 = reinterpret_cast<DWORD64>(frame);
-    context.EFlags = 0x202;
+    if (!frame || GetCurrentThreadId() != arena.thread_id) return EXCEPTION_CONTINUE_SEARCH;
+    // The watchdog took the thread out of the guest while Windows was still
+    // at work on a fault of the guest (it suspends a thread inside its
+    // kernel too): Windows then reports that fault with the registers the
+    // watchdog set. The guest's registers are in the frame already; the
+    // tick that the fault replaces comes late.
+    const bool kicked = context.SegCs == 0x33 && frame->event == EventKick && context.Rsp == frame->host_sp &&
+                        context.Rip == reinterpret_cast<DWORD64>(&neo98_windirect_finish);
+    if (context.SegCs != 0x23 && !kicked)
+    {
+        // An exception of the host's own code while a guest is entered is
+        // not the engine's; one that nothing handles ends the host.
+        static const bool trace = getenv("NEO98_TRACE_CPU") != nullptr;
+        static unsigned traced;
+        if (trace && traced < 16 && ++traced)
+            fprintf(stderr, "DIRECT host exception code=%08lx rip=%llx rsp=%llx info=%llx,%llx event=%llu host_sp=%llx\n",
+                    record.ExceptionCode, (unsigned long long)context.Rip, (unsigned long long)context.Rsp,
+                    (unsigned long long)(record.NumberParameters > 0 ? record.ExceptionInformation[0] : 0),
+                    (unsigned long long)(record.NumberParameters > 1 ? record.ExceptionInformation[1] : 0),
+                    (unsigned long long)frame->event, (unsigned long long)frame->host_sp);
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if (kicked)
+    {
+        ++arena.kicked_faults;
+        arena.late_tick.store(true, std::memory_order_relaxed);
+    }
+    else
+    {
+        const DWORD64 *registers = &context.Rax; // RAX RCX RDX RBX RSP RBP RSI RDI
+        for (unsigned i = 0; i < 8; ++i) frame->gpr[i] = uint32_t(registers[i]);
+        frame->ip = uint32_t(context.Rip);
+        frame->flags = context.EFlags;
+        context.SegCs = 0x33;
+        context.Rsp = frame->host_sp;
+        context.R12 = reinterpret_cast<DWORD64>(frame);
+        context.EFlags = 0x202;
+    }
     // Windows took the base of FS away at a thread switch, and this is the
     // access through FS that followed: once more with the base.
     if (record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && frame->guest_fs && _readfsbase_u64() != frame->guest_fs)
     {
         ++arena.repairs;
+        frame->event = 0;
         context.Rip = reinterpret_cast<DWORD64>(&neo98_windirect_resume);
         return EXCEPTION_CONTINUE_EXECUTION;
     }
@@ -477,9 +512,10 @@ class DirectCpu final : public Cpu
         if (bytes) UnmapViewOfFile(bytes);
         if (section) CloseHandle(section);
         if (getenv("NEO98_NATIVE_STATS"))
-            fprintf(stderr, "DIRECT STATS entries=%llu gates=%llu faults=%llu kicks=%llu views=%llu fs_repairs=%llu\n",
+            fprintf(stderr, "DIRECT STATS entries=%llu gates=%llu faults=%llu kicks=%llu views=%llu fs_repairs=%llu kicked_faults=%llu\n",
                     (unsigned long long)entries, (unsigned long long)gates, (unsigned long long)faults,
-                    (unsigned long long)kicks, (unsigned long long)shown, (unsigned long long)arena.repairs);
+                    (unsigned long long)kicks, (unsigned long long)shown, (unsigned long long)arena.repairs,
+                    (unsigned long long)arena.kicked_faults);
     }
     unsigned Open()
     {
@@ -514,7 +550,7 @@ class DirectCpu final : public Cpu
         switch (value & 0xffff)
         {
         case 0x23: return state.regs[Reg::Cs];
-        case 0x2b: return state.regs[Reg::Ds];
+        case 0x2b: return state.regs[state.regs[Reg::Ds] != state.regs[Reg::Cs] ? Reg::Ds : Reg::Ss];
         case 0x53: return state.regs[Reg::Fs];
         }
         return value;
@@ -884,7 +920,17 @@ class DirectCpu final : public Cpu
                 for (unsigned page = from; page <= to && fits; ++page)
                 {
                     const Show show = Wanted(page);
-                    if (show.kind < 0) continue; // a page of a view that nothing is to be seen at
+                    if (show.kind < 0)
+                    {
+                        // A page of a view that nothing is to be seen at
+                        // stays without access. Not in a view of a host
+                        // block: the block is forgotten and its handle
+                        // closed, and Windows gives the number of a closed
+                        // handle to the next one, so that the next block
+                        // at the address would pass for the one shown.
+                        if (at->second.show.kind == 1) fits = false;
+                        continue;
+                    }
                     fits = show.kind == at->second.show.kind && show.section == at->second.show.section &&
                            show.offset == at->second.show.offset + (uint64_t(page) * Page - begin) &&
                            !(X86::Access(show.protect) & ~X86::Access(at->second.mapped));
@@ -1521,6 +1567,13 @@ unsigned DirectCpu::Run(unsigned begin, unsigned until, unsigned instructions)
         bridge.flags = (guest_flags & 0x00240dd5) | 0x202;
         bridge.gate = reinterpret_cast<uint64_t>(&neo98_windirect_gate);
         bridge.guest_fs = Base(state.regs[Reg::Fs]);
+        // DS and ES hold the flat data selector of Windows, or its code
+        // selector where the guest put its own code selector there: the
+        // scanner of AntiVir reads the memory of DOS through DS = CS, and
+        // the context of an exception has to say so.
+        const unsigned guest_cs = state.regs[Reg::Cs];
+        bridge.guest_ds = guest_cs && state.regs[Reg::Ds] == guest_cs ? 0x23 : 0x2b;
+        bridge.guest_es = guest_cs && state.regs[Reg::Es] == guest_cs ? 0x23 : 0x2b;
         bridge.event = 0;
         bridge.code = bridge.info0 = bridge.info1 = 0;
         memcpy(bridge.guest_fp, &state.fp, sizeof state.fp);
@@ -1560,6 +1613,10 @@ unsigned DirectCpu::Run(unsigned begin, unsigned until, unsigned instructions)
         if (!(guest_flags & 0x100)) bridge.flags &= ~0x100ull;
         state.regs[Reg::Eflags] = unsigned(bridge.flags);
         memcpy(&state.fp, bridge.guest_fp, sizeof state.fp);
+        for (const auto &segment : {std::pair<int, uint64_t>{Reg::Ds, bridge.guest_ds}, {Reg::Es, bridge.guest_es}})
+            if (uint16_t(segment.second) == 0x23) state.regs[segment.first] = guest_cs;
+            else if (uint16_t(segment.second) == 0x2b && guest_cs && state.regs[segment.first] == guest_cs)
+                state.regs[segment.first] = state.regs[Reg::Ss];
         if (bridge.event == EventGate)
         {
             // The far call of the gate left its return address and the code
