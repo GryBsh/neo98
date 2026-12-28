@@ -20,7 +20,7 @@ OUT = ROOT / 'build/display-publish-test'
 
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
-    program = OUT / 'publish'
+    program = OUT / ('publish.exe' if sys.platform == 'win32' else 'publish')
     # As the hosts are built: the header of the palette tables then declares
     # the tables of setup's drive instead of including those of
     # build/generated, which only the private import tools make; the runner

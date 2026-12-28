@@ -29,7 +29,7 @@ def build(out, env):
     common = ['i686-w64-mingw32-gcc', str(source), '-O1', '-nostartfiles']
     subprocess.run([*common, '-DBUILD_DLL', '-shared', '-Wl,--entry,_DllMain@12',
                     '-Wl,--image-base,0xb6000000', '-o', str(dll)], env=env, check=True)
-    pe = pefile.PE(str(dll))
+    pe = pefile.PE(data=dll.read_bytes())    # not mapped: it is written back below
     section = next(s for s in pe.sections if s.Name.rstrip(b'\0') == b'.shared')
     section.Characteristics |= 0x10000000  # IMAGE_SCN_MEM_SHARED
     pe.write(str(dll))

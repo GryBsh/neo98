@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """German typing in the host reaches Notepad through TranslateMessage.
 
-Notepad starts on the pristine C: with the German layout. The host types
+Notepad starts on the pristine C: with the German layout (NEO98_KEYMAP=DE). The host types
 umlauts, sharp s, AltGr characters (@, euro, backslash) and two dead keys; the
 characters come from USER's TranslateMessage through KBDGR's
 tables, not from the host. File, Save (a click on File, then S) saves the text as C:\\B2651.TXT (the path
@@ -54,8 +54,12 @@ def main():
              '4:idle=3000', '5:menu=quit']
     env = dict(os.environ, SDL_VIDEODRIVER='dummy', SDL_AUDIODRIVER='dummy',
                NEO98_HOST_INPUT=';'.join(steps))
-    for key in ('NEO98_HOST_ATTACHED', 'NEO98_HOST_MENU', 'NEO98_KEYMAP'):
+    for key in ('NEO98_HOST_ATTACHED', 'NEO98_HOST_MENU'):
         env.pop(key, None)
+    # The map is named: without a name the keyboard of the PC and the layout
+    # Windows was set up with decide (tools/host_keymap.h), and neither is
+    # German everywhere.
+    env['NEO98_KEYMAP'] = 'DE'
     command = [str(binary), '-', str(ROOT / 'build/generated/notepad-fixedsys.fnt'),
                '--system-tree', '--exe', 'C:\\WINDOWS\\NOTEPAD.EXE', '--quiet',
                '--drive-c', str(drive_c), '--registry', str(registry),

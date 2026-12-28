@@ -4,7 +4,9 @@
 Only imported on Windows (sys.platform == 'win32'), by the tools that have a
 POSIX call without a Windows form in the standard library: an exclusive lock
 on a file (tools/host_lock.py), a UNIX domain socket (QEMU's monitor in
-tools/setup_win98.py), and a sparse file with the size it really occupies.
+tools/setup_win98.py), a sparse file with the size it really occupies, and
+a process that ends with everything it started (the process group of the
+tests, tools/host_test_process.py).
 docs/WINDOWS-HOST.md.
 """
 import ctypes
@@ -13,6 +15,7 @@ import msvcrt
 import os
 import socket
 import stat
+import subprocess
 
 _kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
 _winsock = ctypes.WinDLL('ws2_32', use_last_error=True)
@@ -64,17 +67,19 @@ class _SocketAddress(ctypes.Structure):
 _winsock.socket.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
 _winsock.socket.restype = ctypes.c_size_t
 _winsock.connect.argtypes = [ctypes.c_size_t, ctypes.POINTER(_SocketAddress), ctypes.c_int]
+_winsock.bind.argtypes = [ctypes.c_size_t, ctypes.POINTER(_SocketAddress), ctypes.c_int]
 _winsock.closesocket.argtypes = [ctypes.c_size_t]
 
 AF_UNIX = 1
 
 
-def unix_socket(path, timeout=None):
-    """A connected stream socket of the UNIX domain, as a socket.socket.
+def _unix(path, call, problem):
+    """A stream socket of the UNIX domain that `call` (connect or bind) has
+    tied to `path`, as a socket.socket.
 
     Windows has had the address family since 2018 and QEMU listens on it, but
-    Python's socket module does not know it here. Winsock creates and
-    connects the socket; everything after that is family-neutral."""
+    Python's socket module does not know it here. Winsock creates and ties
+    the socket; everything after that is family-neutral."""
     name = os.fsencode(str(path))
     if len(name) >= 108:
         raise OSError(f'Socket path too long: {path}')
@@ -83,13 +88,23 @@ def unix_socket(path, timeout=None):
     if handle == ctypes.c_size_t(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())
     address = _SocketAddress(AF_UNIX, name)
-    if _winsock.connect(handle, ctypes.byref(address), ctypes.sizeof(address)):
+    if call(handle, ctypes.byref(address), ctypes.sizeof(address)):
         error = ctypes.get_last_error()
         _winsock.closesocket(handle)
-        raise ConnectionError(f'{path}: Windows socket error {error}')
-    connection = socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0, fileno=handle)
+        raise problem(f'{path}: Windows socket error {error}')
+    return socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0, fileno=handle)
+
+
+def unix_socket(path, timeout=None):
+    """A stream socket connected to the UNIX-domain socket at `path`."""
+    connection = _unix(path, _winsock.connect, ConnectionError)
     connection.settimeout(timeout)
     return connection
+
+
+def unix_listener(path):
+    """A stream socket bound to `path`; the caller listens and accepts."""
+    return _unix(path, _winsock.bind, OSError)
 
 
 _kernel32.DeviceIoControl.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
@@ -138,3 +153,84 @@ def make_writable(folder):
                     os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
             except OSError:
                 pass
+
+
+class _JobBasicLimits(ctypes.Structure):
+    _fields_ = [('PerProcessUserTimeLimit', ctypes.c_int64), ('PerJobUserTimeLimit', ctypes.c_int64),
+                ('LimitFlags', wintypes.DWORD), ('MinimumWorkingSetSize', ctypes.c_size_t),
+                ('MaximumWorkingSetSize', ctypes.c_size_t), ('ActiveProcessLimit', wintypes.DWORD),
+                ('Affinity', ctypes.c_size_t), ('PriorityClass', wintypes.DWORD),
+                ('SchedulingClass', wintypes.DWORD)]
+
+
+class _JobLimits(ctypes.Structure):     # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    _fields_ = [('BasicLimitInformation', _JobBasicLimits), ('IoInfo', ctypes.c_uint64 * 6),
+                ('ProcessMemoryLimit', ctypes.c_size_t), ('JobMemoryLimit', ctypes.c_size_t),
+                ('PeakProcessMemoryUsed', ctypes.c_size_t), ('PeakJobMemoryUsed', ctypes.c_size_t)]
+
+
+_kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+_kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+_kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+_kernel32.SetInformationJobObject.restype = wintypes.BOOL
+_kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+_kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+_kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+_kernel32.TerminateJobObject.restype = wintypes.BOOL
+_kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+_kernel32.OpenProcess.restype = wintypes.HANDLE
+_kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+_kernel32.WaitForSingleObject.restype = wintypes.DWORD
+_kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+_ntdll = ctypes.WinDLL('ntdll')
+_ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
+
+
+class Job:
+    """A process with everything it starts, as one thing that can be ended:
+    what a process group and killpg are elsewhere. Windows has no signal a
+    program must obey and no group to send one to; a job object holds every
+    descendant, also one whose parent has gone, and ends them together. They
+    end as well when the job's handle closes, so nothing is left behind by a
+    test whose runner failed."""
+
+    def __init__(self):
+        self.handle = _kernel32.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        limits = _JobLimits()
+        limits.BasicLimitInformation.LimitFlags = 0x2000    # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not _kernel32.SetInformationJobObject(self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def start(self, command, **options):
+        """subprocess.Popen in the job. The process is made suspended and
+        goes on once it is in the job, so no child of it escapes."""
+        flags = options.pop('creationflags', 0) | subprocess.CREATE_NEW_PROCESS_GROUP | 0x4    # CREATE_SUSPENDED
+        process = subprocess.Popen(command, creationflags=flags, **options)
+        handle = wintypes.HANDLE(int(process._handle))
+        if not _kernel32.AssignProcessToJobObject(self.handle, handle):
+            error = ctypes.get_last_error()
+            process.kill()
+            raise ctypes.WinError(error)
+        _ntdll.NtResumeProcess(handle)
+        return process
+
+    def end(self):
+        if self.handle:
+            _kernel32.TerminateJobObject(self.handle, 1)
+            _kernel32.CloseHandle(self.handle)
+            self.handle = None
+
+    __del__ = end
+
+
+def alive(pid):
+    """Whether a process with this number still runs."""
+    handle = _kernel32.OpenProcess(0x100000, False, pid)    # SYNCHRONIZE
+    if not handle:
+        return False
+    try:
+        return _kernel32.WaitForSingleObject(handle, 0) == 258    # WAIT_TIMEOUT
+    finally:
+        _kernel32.CloseHandle(handle)

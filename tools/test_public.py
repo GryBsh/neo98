@@ -37,6 +37,7 @@ TOOLS = ROOT / 'tools'
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(TOOLS))
 import neo98  # noqa: E402
+from host_test_process import start_group, stop_group  # noqa: E402
 
 EXPECTATIONS = TOOLS / 'public_tests.json'
 WINDOWS_DATA = 'Runtime objects need generated Windows data'
@@ -62,7 +63,8 @@ NEEDS_WINDOWS = re.compile(r'No Windows 98 installation at|Run setup first|'
 def platform_key():
     machine = platform.machine().lower()
     machine = {'x86_64': 'x64', 'amd64': 'x64', 'aarch64': 'arm64'}.get(machine, machine)
-    system = {'darwin': 'macos'}.get(sys.platform, 'linux' if sys.platform.startswith('linux') else sys.platform)
+    system = {'darwin': 'macos', 'win32': 'windows'}.get(sys.platform,
+                                                         'linux' if sys.platform.startswith('linux') else sys.platform)
     return f'{system}-{machine}'
 
 
@@ -89,6 +91,15 @@ def arguments_for(script, objects, out_root):
     if "'--binary'" in text or '"--binary"' in text:
         arguments += ['--binary', str(ROOT / 'build/native-app/neo98-host')]
     return arguments
+
+
+def stop(process, hard=False):
+    """End a test and what it started: its process group, on Windows the job
+    it runs in (host_test_process.start_group)."""
+    if sys.platform == 'win32':
+        stop_group(process)
+    else:
+        os.killpg(process.pid, signal.SIGKILL if hard else signal.SIGTERM)
 
 
 def compiles_runtime(text):
@@ -124,8 +135,16 @@ def run(python, script, objects, out_root, timeout, no_windows):
     env.update(NEO98_WIN98_ROOT=str(no_windows), NEO98_SETTINGS_DIR=str(settings),
                NEO98_LOG_DIR=str(logs), SDL_AUDIODRIVER='dummy',
                SDL_VIDEODRIVER=os.environ.get('SDL_VIDEODRIVER', 'dummy'))
-    process = subprocess.Popen(command, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                               text=True, errors='replace', start_new_session=True)
+    if sys.platform == 'win32':
+        # A test's temporary files stay in the build folder, where the run
+        # removes them: a test that fails on Windows may leave a log that
+        # grows, and the user's temporary folder is on the system drive.
+        scratch = out_root / f'temporary-{worker}'
+        shutil.rmtree(scratch, ignore_errors=True)
+        scratch.mkdir(parents=True)
+        env.update(TEMP=str(scratch), TMP=str(scratch))
+    process = start_group(command, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, errors='replace')
     try:
         output, _ = process.communicate(timeout=timeout)
         code = process.returncode
@@ -134,13 +153,13 @@ def run(python, script, objects, out_root, timeout, no_windows):
         # hold up the run: on Linux it is killed; on macOS, where an ARM64 host
         # is never sent SIGKILL, it is left behind. A child that left the
         # group may keep the pipe open, so reading stops after a minute too.
-        os.killpg(process.pid, signal.SIGTERM)
+        stop(process)
         output = ''
         try:
             output, _ = process.communicate(timeout=60)
         except subprocess.TimeoutExpired:
             if sys.platform.startswith('linux'):
-                os.killpg(process.pid, signal.SIGKILL)
+                stop(process, hard=True)
                 try:
                     output, _ = process.communicate(timeout=30)
                 except subprocess.TimeoutExpired:
@@ -148,6 +167,9 @@ def run(python, script, objects, out_root, timeout, no_windows):
             process.stdout.close()
         output = (output or '') + f'\nTimed out after {timeout} s'
         code = None
+    if sys.platform == 'win32':
+        stop(process)   # what the test left running holds its files open and goes on writing
+        shutil.rmtree(scratch, ignore_errors=True)
     shutil.rmtree(settings, ignore_errors=True)
     shutil.rmtree(logs, ignore_errors=True)
     log = out_root / (script.stem + '.log')
@@ -197,6 +219,10 @@ def main(argv=None):
     out_root = neo98.output_directory('public-tests')
     no_windows = out_root / 'no-windows'  # never created: drive C: is absent on purpose
     python = neo98.analysis_python()
+    if sys.platform == 'win32':
+        # Tests compile host code themselves; on Windows that needs the POSIX layer.
+        from native_app import host_layer_config
+        host_layer_config()
     try:
         from native_app import object_directory
         objects = object_directory()

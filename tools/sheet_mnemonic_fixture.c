@@ -331,8 +331,11 @@ static void desk(void)
     {
         char text[80];
         DWORD process = 0;
+        /* The process first, then the comparison with it: C does not say in
+         * which order the arguments of one call are worked out. */
+        const int same_thread = GetWindowThreadProcessId(desk_sheet, &process) == desk_thread;
         wsprintfA(text, "desk.start=1,colors:%d,advanced:%d,thread:%d,process:%d,attach:%d", desk_combo != 0,
-                  desk_advanced != 0, desk_thread != 0, GetWindowThreadProcessId(desk_sheet, &process) == desk_thread,
+                  desk_advanced != 0, desk_thread != 0, same_thread,
                   process == pi.dwProcessId, AttachThreadInput(GetCurrentThreadId(), desk_thread, TRUE));
         AttachThreadInput(GetCurrentThreadId(), desk_thread, FALSE);
         line(text);

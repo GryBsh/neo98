@@ -28,7 +28,7 @@ pacman -S --needed git make patch \
     mingw-w64-ucrt-x86_64-nasm mingw-w64-ucrt-x86_64-sdl2-compat \
     mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-python-pefile \
     mingw-w64-ucrt-x86_64-python-pillow mingw-w64-ucrt-x86_64-python-capstone \
-    mingw-w64-ucrt-x86_64-unicorn \
+    mingw-w64-ucrt-x86_64-unicorn mingw-w64-ucrt-x86_64-python-unicorn \
     mingw-w64-ucrt-x86_64-vulkan-headers mingw-w64-ucrt-x86_64-vulkan-loader \
     mingw-w64-ucrt-x86_64-shaderc mingw-w64-ucrt-x86_64-glslang
 git clone https://github.com/horvath456/neo98.git
@@ -164,6 +164,11 @@ that chose the hosted Linux path now choose it on Windows too.
   with the i386 code generator of Unicorn's TCG. The Linux host runs guest
   code directly on the processor with Syscall User Dispatch, which Windows
   has no counterpart of, so this host is slower than the Linux one.
+  One of Neo98's patches to Unicorn is for Windows alone
+  (`tools/build_unicorn_host.py`, group `commit`): Unicorn commits its
+  translation buffer piece by piece here and got the size of the last piece
+  wrong, so the host ended with an access violation once a guest had filled
+  the 64 MiB.
 - **Threads of the guest** are fibers with an assembly switch of their own,
   `src/fiber_x86_64_windows.S`. It follows the Windows x64 calling
   convention and switches the stack bounds in the TIB, so that C++
@@ -221,6 +226,117 @@ that chose the hosted Linux path now choose it on Windows too.
 
 `python neo98.py run` writes the host's output to `build/host-session.log`.
 
+## Tests
+
+```sh
+pacman -S --needed mingw-w64-i686-gcc   # i686-w64-mingw32-gcc builds the test programs
+export PATH=$PATH:/mingw32/bin
+python tools/test_public.py
+```
+
+runs the tests that need no Windows 98, as CI does on the other systems
+([BUILDING.md](BUILDING.md#tests)). That runner hides drive C:, so a
+test that needs Windows 98 counts as such; started by itself
+(`build/analysis-venv/bin/python tools/test_NAME.py`) such a test takes
+`build/win98-c`. `tools/public_tests.json` lists under
+`windows-x64` the tests of what this host does not have (MS-DOS programs,
+saved states, ARM64 programs, the host devices service, updates).
+
+The tests are written for macOS and Linux. What they take for granted there
+is given to them in one place each instead of in every test. What concerns
+Python itself is in `tools/windows_python.py`, which `neo98.py`,
+`tools/win98_c.py` and `tools/test_support.py` import on Windows, so every
+test has it:
+
+- **Sanitizers.** The tests name `-fsanitize=address,undefined`; clang of
+  UCRT64 has no runtime for it, so `neo98.tool_environment` takes the flag
+  off clang's command line (`CCC_OVERRIDE_OPTIONS`). Only the CLANG64
+  environment of MSYS2 has those runtimes.
+- **The POSIX layer.** Many tests call `clang++` themselves on sources of
+  the hosts. `native_app.host_layer_config` writes a clang configuration
+  file, which `tool_environment` names to clang: every program compiled for
+  this PC gets the headers of `tools/host_windows/posix`, links the layer
+  (`libneo98posix.a`) and has the 8 MiB stack of the other systems, where a
+  test keeps the whole machine on it. A program for the guest
+  (`--target=...`) gets none of that, and `--no-default-config` keeps it
+  from a file that wants the real headers of Windows.
+- **Program names.** clang names a program `NAME.exe` when it is asked for
+  `NAME`, and the tests read, hash and remove `NAME`. After a link by clang,
+  `windows_python` gives the program that second name (a hard link). Windows
+  starts a program whatever its name ends in, as long as the path is
+  absolute.
+- **Read-only files.** Windows deletes no file with the read-only
+  attribute, which the read-only files of a copy of drive C: carry;
+  `shutil.rmtree` clears it first.
+- **Unicorn.** A program a test links finds Neo98's `libunicorn.dll`
+  through the search path of the tool environment
+  (`build/unicorn-host/lib`): Windows has no rpath.
+- **Text files.** Python ends the lines of a text file with CR LF here,
+  and what reads the files of the tests expects the bytes that were written
+  (the click script of the probe, a batch file for the guest, a size that
+  is compared). `open` writes a text
+  file with the line ends it was given unless the caller names others.
+- **Long command lines.** Windows takes 32767 characters, and the link of a
+  test's runner names some hundreds of objects by their full paths.
+  clang gets such a line in a response file.
+- **`os.sync`** does not exist in Python on Windows; it is given as
+  a call that does nothing.
+- **Short sleeps.** Windows rounds a wait up to its timer period, 15.6 ms
+  unless a program asks for less, and the hosts and the runners of the
+  tests sleep one millisecond at a time while the guest idles. The POSIX
+  layer asks for a period of 1 ms when a program starts
+  (`tools/host_windows/posix_process.cpp`).
+- **Limits that assumed another speed.** A round of the engine with
+  nothing to run comes back at once, and the runner here is built without
+  the sanitizers: the 40000 rounds `tools/test_process_end_screen_native.cpp`
+  waited for a child that lives 200 ms were over after 150 ms, and it waits
+  by the machine's clock now. The other way round,
+  `tools/test_module_table_host.py` allowed 60 seconds for 600 loads of a
+  DLL, which ran out at 575 with other tests beside it; it allows 180.
+- **The programs of the tests.** gcc 16 of MSYS2 works out the arguments
+  of a call from the right, and a line such as
+  `addf("%d/%d", set(list), count(list))` then reports the count from
+  before the change: the fixtures give each such answer a call of its own.
+  `nasm` 3 wants the size of an operand at the memory operand
+  (`mov word [x], label`).
+- `build/analysis-venv`, which the tests start Python from, is a virtual
+  environment over the packages of MSYS2; `neo98.py` makes it.
+- A test and everything it starts run in a job object
+  (`tools/windows_host.py`), which stands in for the process group of the
+  other systems: it ends with the test, whatever the test left running.
+  The tests' temporary files are in `build/public-tests`, not in the
+  user's temporary folder.
+- A build may replace a host that still runs (a test builds while another
+  runs the host): the old file is renamed aside and removed by a later
+  build (`native_app.put_program`).
+- An antivirus program may take the small test programs the tests build
+  for infected and remove them; the folder of the checkout needs an
+  exception then.
+
+### Timed input
+
+The host tests drive the host with `NEO98_HOST_INPUT="seconds:action=value;..."`,
+the input script of the other hosts (`tools/host_input_linux.h`); the
+Windows host runs the same script. `NEO98_HOST_DEADLINE` and
+`NEO98_HOST_STATS` work as there, and without a screen
+(`SDL_VIDEODRIVER=dummy`) the host ends when its first program has and
+leaves the clipboard of the PC alone: nothing of it reaches the guest, and
+nothing the guest copies reaches it. `NEO98_HOST_SCREEN=WxH` stands in for
+the room the window has on the screen, and the host says the size of its
+window as the others do (`NEO98 HOST canvas`, `NEO98 HOST view`).
+`motion=x,y[,dx,dy]` is the hand on the mouse at a point of the window,
+and `windows=1` lists the guest windows that have a button on the taskbar.
+Steps this host does not take yet, each named on the terminal when a script
+uses it: the clipboard of the PC (`pbtext`, `pbfiles`, `pbimage`, `pbdump`:
+a test must not write to the clipboard of the person at the PC, and the
+host has no private one yet), `hostshot` and `mask`, `hand`,
+saved states (`state`, `wstate`), `touch`, `menu=describe` and the
+`native-` steps of the seamless view.
+
+`--exe` takes a path of Windows 98 (`C:\WINDOWS\NOTEPAD.EXE`) or a file of
+the PC. A drive letter starts both here: with forward slashes, as the tools
+of MSYS2 write a path, it is the file of the PC when there is one.
+
 ## What is missing
 
 - **DirectX of the stock installation is 6.1.** A game for DirectX 7 or
@@ -234,8 +350,29 @@ that chose the hosted Linux path now choose it on Windows too.
   that asks for the CD image and the key and starts setup with it.
 - **Speed.** Everything runs in Unicorn. The first start of the desktop
   takes about half a minute on a current PC.
-- The test suites (`python neo98.py test`) and the sanitizer builds have
-  not been run on Windows.
+- **Some of the tests.** Of the 452 tests that need Windows 98, 368 pass
+  here and 39 need tools that are not in this tree. A pass over all of
+  them with three at a time gave 366 and one with four at a time 359:
+  scripts with fixed times come late where Unicorn runs the guest and
+  other tests have the processor. `test_wheel_host.py` passes alone (four
+  runs of four) and lost one to three of its twenty checks, other ones
+  each time, in three passes with others beside it; the rest of those
+  tests passed two at a time. Of
+  the other 45, 41 test what this list names as missing (23 of them MS-DOS
+  programs). Four are open, none by a host that stops or never ends:
+  `test_device_manager_host.py` takes half an hour and misses the page of
+  two devices of fourteen, whose script allows a fixed time for each page;
+  `test_host_desktop_size.py` (19 of 21) loses the title of a click to the
+  move of the pointer that follows it; `test_desktop_menu_close_host.py`
+  (11 of 13) finds the area it compares covered by the dialog; and in
+  `test_strings_win16_host.py` a string function of KERNEL given a null
+  pointer ends with a page fault at address 0, where the port expects the
+  general protection fault it answers.
+  `python tools/test_public.py` itself hides drive C: and runs
+  without unexpected failures ([Tests](#tests)). There are no sanitizer
+  builds: clang of UCRT64 comes without those runtimes.
+- **Small parts of the window host**: the note in the title when a program
+  stopped answering, the microphone item of the menu, a joystick.
 
 ## Licenses in a Windows build
 

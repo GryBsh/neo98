@@ -32,7 +32,7 @@ def main():
                'CreateThread': 24, 'WaitForSingleObject': 8, 'GetExitCodeThread': 8,
                'RaiseException': 16}}
     exe = fixture(out / 'fixture', ROOT / 'tools/resource_write_fixture.c', imports)
-    pe = pefile.PE(str(exe))
+    pe = pefile.PE(data=exe.read_bytes())    # not mapped: it is written back below
     section = next(s for s in pe.sections if s.Name.rstrip(b'\0') == b'.testres')
     section.Characteristics = 0x40000040
     directory = pe.OPTIONAL_HEADER.DATA_DIRECTORY[2]

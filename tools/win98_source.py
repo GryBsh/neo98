@@ -3,12 +3,15 @@
 """Select one installation ISO from a file, ZIP or 7z without mounting it."""
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
+import queue
 import selectors
 import shutil
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 import zipfile
 
@@ -130,6 +133,54 @@ def _sevenzip():
     return program
 
 
+def _chunks(process, deadline):
+    """Each piece of a helper's two outputs as ('out' or 'err', bytes), until
+    both have ended. A helper that goes silent past the deadline is an error."""
+    late = RuntimeError('Reading the 7z archive timed out.')
+    if sys.platform == 'win32':
+        # select() takes only sockets on Windows, so one thread reads each pipe.
+        # A thread that is still reading ends when the caller ends the helper.
+        pieces = queue.Queue(maxsize=16)
+
+        def read(name, pipe):
+            try:
+                while chunk := pipe.read1(65536):
+                    pieces.put((name, chunk))
+            except (OSError, ValueError):
+                pass
+            pieces.put((name, b''))
+
+        for name, pipe in (('out', process.stdout), ('err', process.stderr)):
+            threading.Thread(target=read, args=(name, pipe), daemon=True).start()
+        open_pipes = 2
+        while open_pipes:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise late
+            try:
+                name, chunk = pieces.get(timeout=min(remaining, .2))
+            except queue.Empty:
+                continue
+            if chunk:
+                yield name, chunk
+            else:
+                open_pipes -= 1
+        return
+    with selectors.DefaultSelector() as selector:
+        selector.register(process.stdout, selectors.EVENT_READ, 'out')
+        selector.register(process.stderr, selectors.EVENT_READ, 'err')
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise late
+            for key, _ in selector.select(min(remaining, .2)):
+                chunk = key.fileobj.read1(65536)
+                if chunk:
+                    yield key.data, chunk
+                else:
+                    selector.unregister(key.fileobj)
+
+
 def _pipe(command, limit, *, output=None, timeout=30):
     """Bound a helper's output and time, including a stalled decoder."""
     process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -137,29 +188,19 @@ def _pipe(command, limit, *, output=None, timeout=30):
     data, errors, written = bytearray(), bytearray(), 0
     deadline = time.monotonic() + timeout
     try:
-        with selectors.DefaultSelector() as selector:
-            selector.register(process.stdout, selectors.EVENT_READ, 'out')
-            selector.register(process.stderr, selectors.EVENT_READ, 'err')
-            while selector.get_map():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise RuntimeError('Reading the 7z archive timed out.')
-                for key, _ in selector.select(min(remaining, .2)):
-                    chunk = key.fileobj.read1(65536)
-                    if not chunk:
-                        selector.unregister(key.fileobj)
-                    elif key.data == 'err':
-                        errors.extend(chunk)
-                        if len(errors) > 65536:
-                            raise RuntimeError('Too many errors while reading the 7z archive.')
-                    else:
-                        written += len(chunk)
-                        if written > limit:
-                            raise RuntimeError('The 7z archive exceeds its declared size.')
-                        if output is None:
-                            data.extend(chunk)
-                        else:
-                            output.write(chunk)
+        for name, chunk in _chunks(process, deadline):
+            if name == 'err':
+                errors.extend(chunk)
+                if len(errors) > 65536:
+                    raise RuntimeError('Too many errors while reading the 7z archive.')
+            else:
+                written += len(chunk)
+                if written > limit:
+                    raise RuntimeError('The 7z archive exceeds its declared size.')
+                if output is None:
+                    data.extend(chunk)
+                else:
+                    output.write(chunk)
         try:
             status = process.wait(timeout=max(.001, deadline - time.monotonic()))
         except subprocess.TimeoutExpired as error:

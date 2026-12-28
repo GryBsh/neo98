@@ -34,7 +34,7 @@ SHARED, WRITE = 0x10000000, 0x80000000
 def share(path, stamp):
     """Mark the sections shared, `.fixed` read-only; return where they lie."""
     import pefile
-    image = pefile.PE(str(path))
+    image = pefile.PE(data=path.read_bytes())    # not mapped: it is written back below
     image.FILE_HEADER.TimeDateStamp = stamp
     for section in image.sections:
         name = section.Name.rstrip(b'\0')

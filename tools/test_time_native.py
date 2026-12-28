@@ -92,7 +92,7 @@ def main():
     # Compile separately so clang does not create a large dSYM at link time.
     from native_build import compile_objects
     flags=['-std=c++17','-O1','-g','-fsanitize=address,undefined', *_native_app().engine_flags(),*_runner_windows().FLAGS,'-fno-sanitize-recover=all']
-    paths=[directory/'tools/test_time_native.cpp',directory/('src/fiber_x86_64.S' if __import__('platform').machine() == 'x86_64' else 'src/fiber_aarch64.S'),
+    paths=[directory/'tools/test_time_native.cpp',directory/('src/'+_native_app().fiber_source().name),
            *[directory/'src'/f'{name}.cpp' for name in sources]]
     objects=compile_objects(directory,paths,flags,environment,OUT/'object-cache')
     command=['clang++',*flags,*map(str,objects),*_engine_link_extra(),*_native_app().unicorn_link(lib),'-o',str(OUT/'test-time-native')]

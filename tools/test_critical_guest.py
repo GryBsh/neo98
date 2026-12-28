@@ -72,7 +72,7 @@ def main():
     windows, font = runner_windows.prepare(OUT)
     env = {**env, **windows}
     objects = Path(native_app.object_directory(content=True))
-    names = [('fiber_x86_64.S' if __import__('platform').machine() == 'x86_64' else 'fiber_aarch64.S')] + [n + '.cpp' for n in native_app.runtime_sources()]
+    names = [(__import__('native_app').fiber_source().name)] + [n + '.cpp' for n in native_app.runtime_sources()]
     library = native_app.unicorn_library()
     binary = OUT / 'test-critical-guest'
     run('runner-link', ['clang++', '-std=c++17', '-O1', '-g', '-fsanitize=address,undefined',

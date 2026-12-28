@@ -72,8 +72,11 @@ def runs():
                 ('unicorn, allocator', posix, {'NEO98_CPU': 'unicorn'})]
     import native_app
     library = native_app.unicorn_library()
-    link = [str(library), '-Wl,-rpath,' + str(Path(library).parent)]
-    result = [('unicorn', build('ring-alias', [*CORE, 'src/x86_cpu_unicorn.cpp', 'src/jit_memory.cpp'], [], link),
+    link, pool = [str(library), '-Wl,-rpath,' + str(Path(library).parent)], ['src/jit_memory.cpp']
+    if sys.platform == 'win32':
+        # Unicorn of MSYS2 is a DLL on the search path that takes its memory itself.
+        link, pool = [str(library)], []
+    result = [('unicorn', build('ring-alias', [*CORE, 'src/x86_cpu_unicorn.cpp', *pool], [], link),
                {'NEO98_CPU': 'unicorn'})]
     if sys.platform == 'darwin' and os.environ.get('NEO98_WITH_FEX') != '0':
         import build_fex_host

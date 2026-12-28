@@ -725,6 +725,25 @@ def patch_cpu_exec_c_exception(text):
 """ + marker)
 
 
+def patch_translate_all_c_commit(text):
+    """Windows commits the translation buffer as it fills, and the last piece fits.
+
+    Unicorn reserves the buffer on Windows and commits 4 MiB from the address of
+    each fault. The pieces do not stay on 4 MiB steps: a write that begins in
+    the middle of a page commits that page too. So the last piece reaches past
+    the end of the reservation, and for that case upstream means to commit only
+    the rest but computes the same 4 MiB again. VirtualAlloc refuses a range
+    that leaves the reservation, the fault goes unanswered and the host ends
+    with an access violation. QEMU fills the buffer to the end before it
+    empties it, so every guest that translates 64 MiB once came here: Explorer
+    opening Web Folders did after about ten seconds.
+    """
+    marker = '                size = base_end - base;\n'
+    assert text.count(marker) == 1
+    return text.replace(marker, '                /* NEO98: commit, tools/build_unicorn_host.py. */\n'
+                                '                size = right - base;\n')
+
+
 # Each group is one change with one reason, and a group may touch several files.
 # The groups apply in this order; `--without` leaves single groups out so a
 # measurement can say what one of them is worth. "build" is not optional: the
@@ -755,6 +774,10 @@ PATCHES = {
     'tscpause': {'qemu/target/i386/misc_helper.c': patch_misc_helper_c_tscpause,
                  'uc.c': patch_uc_c_tscpause},
 }
+# Only the Windows half of the file changes, so only Windows builds it: the
+# stamp of the other hosts stays what it was.
+if sys.platform == 'win32':
+    PATCHES['commit'] = {'qemu/accel/tcg/translate-all.c': patch_translate_all_c_commit}
 
 
 def patched_sources(without=()):

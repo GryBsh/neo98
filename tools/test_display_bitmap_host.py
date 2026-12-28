@@ -16,7 +16,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import resource
+try:
+    import resource
+except ImportError:    # Python has it on macOS and Linux only
+    resource = None
 import shutil
 import signal
 import struct
@@ -41,7 +44,7 @@ def main():
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     disk_room.require(8.0)
-    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    if resource: resource.setrlimit(resource.RLIMIT_CORE, (0, 0))    # Windows writes no core file
     exe = out / 'PROBE.EXE'
     environment = neo98.tool_environment()
     subprocess.run(['i686-w64-mingw32-gcc', '-O1', '-ffreestanding', '-fno-builtin', '-nostdlib',

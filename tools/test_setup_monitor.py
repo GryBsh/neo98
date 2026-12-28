@@ -3,6 +3,7 @@
 """Check setup's HMP client against fragmented terminal replies."""
 from pathlib import Path
 import socket
+import sys
 import tempfile
 import threading
 import time
@@ -13,7 +14,12 @@ def main():
     with tempfile.TemporaryDirectory(prefix='neo98 monitor ') as temporary:
         root=Path(temporary);monitor=root/'monitor.sock';screen=root/'screen.ppm'
         commands=[];errors=[]
-        server=socket.socket(socket.AF_UNIX);server.bind(str(monitor));server.listen();server.settimeout(5)
+        if sys.platform=='win32':
+            # Python has no AF_UNIX on Windows; Winsock has, and QEMU uses it.
+            import windows_host;server=windows_host.unix_listener(monitor)
+        else:
+            server=socket.socket(socket.AF_UNIX);server.bind(str(monitor))
+        server.listen();server.settimeout(5)
         def send(connection,data):
             for part in (data[:1],data[1:5],data[5:-2],data[-2:]):
                 connection.sendall(part);time.sleep(.01)

@@ -157,6 +157,13 @@ inline Options Scan(int argc, char **argv)
 }
 inline bool GuestPath(const char *path)
 {
+#ifdef _WIN32
+    // On Windows a drive letter starts a path of the PC as well. With
+    // forward slashes, as the tools of MSYS2 write it, the path is the file
+    // of the PC when there is one; with backslashes it is of Windows 98.
+    if (struct stat info; path && path[0] && path[1] == ':' && path[2] == '/' && !stat(path, &info) && S_ISREG(info.st_mode))
+        return false;
+#endif
     return path && path[0] && path[1] == ':' && (path[2] == '\\' || path[2] == '/');
 }
 // Read one file of the layered volume, so a program can start from the tree

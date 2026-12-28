@@ -115,7 +115,9 @@ def main():
                         try:
                             rejected.recv(16)
                             raise AssertionError('Loopback-only UDP answered on the LAN address')
-                        except socket.timeout:
+                        except (socket.timeout, ConnectionResetError):
+                            # Windows hands the refusal of the port to the
+                            # sender; the other systems say nothing.
                             pass
                 with socket.create_connection((target, tcp_port), timeout=3) as tcp:
                     tcp.sendall(b'ping')

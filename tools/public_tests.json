@@ -9,5 +9,35 @@
       "test_media_change_guest.py": "fails on macOS 15 CI: MEDIA CHANGE FAIL: 13 of 14 checks; see \u2026/media-change",
       "test_screen_dc_focus_host.py": "fails on macOS 15 CI: AssertionError: ('fex', 11, '')"
     }
+  },
+  "windows-x64": {
+    "known_failures": {
+      "test_arm64_c_builtins.py": "ARM64 programs are a feature of the Mac host; tools/arm64_sdk.py is not ported",
+      "test_arm64_dx_headers.py": "ARM64 programs are a feature of the Mac host; tools/arm64_sdk.py is not ported",
+      "test_arm64_sdk_host.py": "ARM64 programs are a feature of the Mac host; tools/arm64_sdk.py is not ported",
+      "test_camera_host.py": "the host devices service has no Windows back end",
+      "test_dos_auto_font_host.py": "MS-DOS programs are missing on Windows: the DOSBox core is not built there",
+      "test_dos_dpmi_api_host.py": "MS-DOS programs are missing on Windows: the DOSBox core is not built there",
+      "test_dos_dpmi_client_native.py": "MS-DOS programs are missing on Windows: the DOSBox core is not built there",
+      "test_dos_dpmi_nested_irq_native.py": "MS-DOS programs are missing on Windows: the DOSBox core is not built there",
+      "test_dos_dpmi_nt_native.py": "MS-DOS programs are missing on Windows: the DOSBox core is not built there",
+      "test_dos_paste_host.py": "MS-DOS programs are missing on Windows: the DOSBox core is not built there",
+      "test_dos_pif_search_host.py": "MS-DOS programs are missing on Windows: the DOSBox core is not built there",
+      "test_dos_pit_counter.py": "MS-DOS programs are missing on Windows: the DOSBox core is not built there",
+      "test_dos_resize_host.py": "MS-DOS programs are missing on Windows: the DOSBox core is not built there",
+      "test_dos_resume_frames.py": "MS-DOS programs are missing on Windows: the DOSBox core is not built there",
+      "test_dos_settings_effect_host.py": "MS-DOS programs are missing on Windows: the DOSBox core is not built there",
+      "test_dos_state_schema.py": "saved states are missing in the Windows host",
+      "test_dos_window_host.py": "MS-DOS programs are missing on Windows: the DOSBox core is not built there",
+      "test_host_devices_claims.py": "the host devices service has no Windows back end",
+      "test_media_center_host.py": "Media Center has no Windows host; the test drives the Linux host under X11 or the Mac host",
+      "test_multitouch_host.py": "ARM64 programs are a feature of the Mac host; tools/arm64_sdk.py is not ported",
+      "test_release_bundle.py": "packages and updates are missing on Windows",
+      "test_savestates_command.py": "saved states are missing in the Windows host",
+      "test_state_address_typedef.py": "saved states are missing in the Windows host",
+      "test_state_frames_inputs.py": "saved states are missing in the Windows host",
+      "test_update_app.py": "packages and updates are missing on Windows",
+      "test_update_package.py": "packages and updates are missing on Windows"
+    }
   }
 }

@@ -7,6 +7,7 @@ import hashlib
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -87,7 +88,9 @@ class BootTests(unittest.TestCase):
             self.assertIn(b'C:\\NEO98\\MSBATCH.INF /IS /IE /IM', second)
             self.assertLess(second.index(b'DEL C:\\AUTOEXEC.BAT'), second.index(b'NEO98_SETUP_START'))
             self.assertFalse(list(root.glob('boot-*')))
-            self.assertEqual((root / 'floppy').stat().st_mode & 0o777, 0o600)
+            # Windows keeps no owner-only bit: the folder's access list decides there.
+            private = 0o666 if sys.platform == 'win32' else 0o600
+            self.assertEqual((root / 'floppy').stat().st_mode & 0o777, private)
 
     @unittest.skipUnless(os.environ.get('NEO98_BOOT_TEST_ISO'), 'Set NEO98_BOOT_TEST_ISO for real media smoke')
     def test_real_media_two_boots(self):

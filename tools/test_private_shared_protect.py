@@ -23,7 +23,7 @@ def main():
     out=ROOT/'build/private-shared-protect';out.mkdir(exist_ok=True)
     exe=fixture(out/'fixture',ROOT/'tools/private_shared_protect_fixture.c',{'KERNEL32':{
         'ExitProcess':4,'VirtualProtect':16,'VirtualQuery':12,'IsBadWritePtr':8}})
-    pe=pefile.PE(str(exe));section=next(s for s in pe.sections if s.Name.rstrip(b'\0')==b'.shared')
+    pe=pefile.PE(data=exe.read_bytes());section=next(s for s in pe.sections if s.Name.rstrip(b'\0')==b'.shared')
     section.Characteristics=0x50000040;pe.write(str(exe))
     digest=hashlib.sha256(exe.read_bytes()).hexdigest();results=[]
     with tempfile.TemporaryDirectory(prefix='private-c-',dir=out) as temporary:

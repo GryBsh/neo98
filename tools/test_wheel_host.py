@@ -232,9 +232,13 @@ def main():
     steps.add('scroll=0,53.6,begin', 1.0).add('lists=1', 0.5)
     steps.add('scroll=0,-53.6,begin', 1.0).add('lists=1', 0.5).add('shot={out}/winfile.ppm')
     def winfile_tree(run):
-        # Keep six rows of scrolling available regardless of the imported C:.
+        # Keep six rows of scrolling available regardless of the imported C:,
+        # and more columns of files than the window shows: a C: fresh from
+        # setup has some twenty entries in its root, which all fit.
         for index in range(32):
             (run / 'c' / f'WHEEL{index:03d}').mkdir(exist_ok=True)
+        for index in range(64):
+            (run / 'c' / f'WHEEL{index:03d}.TXT').touch()
 
     code, text, run = host(binary, out, 'winfile', 'C:\\WINDOWS\\WINFILE.EXE', 'WINFILE.EXE',
                            steps.steps, int(steps.time) + 25, pristine, win98_c.journal(pristine),

@@ -16,8 +16,10 @@
 #include "host_gpu.h"
 #include "host_mouse_buttons.h"
 #include "host_scroll_linux.h"
+#include "host_seamless.h"
 #include "guest_screen_scale.h"
 #include "linux_session.h"
+#include "host_input_linux.h"
 #include "host_windows/window_shell.h"
 #include <algorithm>
 #include <map>
@@ -139,15 +141,21 @@ struct ClipboardBridge
         memcpy(*dib, data.data(), data.size());
         return true;
     }
-    ClipboardBridge()
+    // Without a screen (SDL's dummy driver, as the tests start the host)
+    // there is no bridge: the clipboard of the PC belongs to the person in
+    // front of it, and a test must neither read it nor write to it.
+    const bool bridged;
+    explicit ClipboardBridge(bool bridge) : bridged(bridge)
     {
+        if (!bridged) return;
         provider = {this, Text, Files, Image};
         X86::HostClipboard::SetProvider(&provider);
         generation = X86::HostClipboard::Guest().generation;
     }
-    ~ClipboardBridge() { X86::HostClipboard::SetProvider(nullptr); }
+    ~ClipboardBridge() { if (bridged) X86::HostClipboard::SetProvider(nullptr); }
     void Pump()
     {
+        if (!bridged) return;
         const auto &content = X86::HostClipboard::Guest();
         if (content.generation != generation)
         {
@@ -284,12 +292,18 @@ int main(int argc, char **argv)
         scale = unsigned(std::clamp(int(std::lround(dpi / 96)), 1, 4));
     bool fullscreen = options.fullscreen;
     // The window for a canvas: as many points per pixel as the scale says,
-    // fewer where the screen is smaller.
+    // fewer where the screen is smaller. The frame and the menu bar take
+    // their part of the screen. NEO98_HOST_SCREEN=WxH stands in for the room
+    // the window has, as in the other hosts: the dummy driver of the tests
+    // has one display of its own size.
     const auto window_size = [&](int canvas_width, int canvas_height, int &window_width, int &window_height) {
         SDL_Rect usable{};
         if (SDL_GetDisplayUsableBounds(0, &usable)) usable = {};
-        GuestScreenScale::WindowForCanvas(canvas_width, canvas_height, int(scale), usable.w ? usable.w - 16 : 0,
-                                          usable.h ? usable.h - 80 : 0, window_width, window_height);
+        if (usable.w) usable.w -= 16;
+        if (usable.h) usable.h -= 80;
+        if (const char *screen = getenv("NEO98_HOST_SCREEN"); screen && *screen) sscanf(screen, "%dx%d", &usable.w, &usable.h);
+        GuestScreenScale::WindowForCanvas(canvas_width, canvas_height, int(scale), usable.w, usable.h, window_width,
+                                          window_height);
     };
     int window_width = 0, window_height = 0;
     window_size(width, height, window_width, window_height);
@@ -353,14 +367,37 @@ int main(int argc, char **argv)
         if (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) SDL_WarpMouseInWindow(window, window_x, window_y);
     });
     struct CursorProvider { ~CursorProvider() { X86::Application::SetHostCursorProvider(nullptr, nullptr); } } cursor_provider;
+    // What the other hosts say of their window, and the tests read: the
+    // canvas, the window, and where SDL's logical size puts the canvas in it
+    // (as large as it fits with its proportions, in the middle). A line for a
+    // new canvas size, another for a new scale or full screen.
+    int framed_width = width, framed_height = height;
+    const auto say_window = [&](bool view) {
+        int w = 0, h = 0;
+        SDL_GetWindowSize(window.get(), &w, &h);
+        const double fit = std::min(double(w) / width, double(h) / height);
+        const int guest_width = int(width * fit), guest_height = int(height * fit);
+        if (view) printf("NEO98 HOST view scale=%u fullscreen=%d window=%dx%d", scale, fullscreen ? 1 : 0, w, h);
+        else printf("NEO98 HOST canvas %dx%d window=%dx%d", width, height, w, h);
+        printf(" guest=%d,%d,%dx%d\n", (w - guest_width) / 2, (h - guest_height) / 2, guest_width, guest_height);
+        fflush(stdout);
+    };
+    say_window(false);
     // A person sits in front of this host: an unhandled exception shows the
     // error box of Win98 and ends only its process, and leaves a report.
     X86::Application::SetFaultBox(true);
     X86::Application::SetCrashHook(&session, [](void *context, X86::Application &process, const char *reason) {
         static_cast<LinuxHost::Session *>(context)->Report(reason, process);
     });
-    ClipboardBridge clipboard;
+    const bool headless = SDL_GetCurrentVideoDriver() && !strcmp(SDL_GetCurrentVideoDriver(), "dummy");
+    ClipboardBridge clipboard(!headless);
     User::ShowPointer(true);
+    // --wheel-focus: the wheel scrolls the window with the focus, as in
+    // Windows 98, and not the one under the pointer. NEO98_WHEEL_FOCUS=1 is
+    // the option for a test, as in the other hosts.
+    bool wheel_focus = options.wheel_focus;
+    if (const char *wanted = getenv("NEO98_WHEEL_FOCUS"); wanted && *wanted == '1') wheel_focus = true;
+    User::SetWheelToPointer(!wheel_focus);
     const unsigned language = HostKeymap::Language();
     LinuxScroll::Wheel host_wheel;
     struct HeldKey { unsigned vk, scan; bool extended; };
@@ -403,14 +440,17 @@ int main(int argc, char **argv)
         fullscreen = value;
         SDL_SetWindowFullscreen(window.get(), value ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
         WindowShell::ShowMenu(!value);
-        printf("NEO98 HOST view scale=%u fullscreen=%d\n", scale, value ? 1 : 0);
+        say_window(true);
     };
     const auto set_scale = [&](unsigned value) {
         scale = value;
-        if (fullscreen) return;
-        int w = 0, h = 0;
-        window_size(width, height, w, h);
-        SDL_SetWindowSize(window.get(), w, h);
+        if (!fullscreen)
+        {
+            int w = 0, h = 0;
+            window_size(width, height, w, h);
+            SDL_SetWindowSize(window.get(), w, h);
+        }
+        say_window(true);
     };
 
     const bool input_trace = getenv("NEO98_HOST_INPUT_TRACE") != nullptr;
@@ -422,6 +462,87 @@ int main(int argc, char **argv)
     bool running = true, expired = false, reboot = false, exitwindows_reboot = false, dos_mode_next = false;
     bool texture_dirty = true, paused = false, online = !options.offline;
     WindowShell::State shell_state;
+    // NEO98_HOST_INPUT="seconds:action=value;...": the input script of the
+    // other hosts (tools/host_input_linux.h), by which the host tests press
+    // keys, click and take pictures. The steps of a host that this one has
+    // not are named as unknown on the terminal.
+    LinuxHost::Script input;
+    LinuxGtk::resize = [&](int w, int h) { if (!fullscreen) SDL_SetWindowSize(window.get(), w, h); };
+    LinuxHost::scroll_input = [&](bool trackpad, double up, double right, bool first, bool momentum) {
+        if (trackpad)
+        {
+            const HostScroll out = host_wheel.wheel.Points(up, right, double(scale), first, momentum);
+            printf("NEO98 HOST input scroll up=%g right=%g units=%d,%d flags=%u pointer=%d\n", up, right, out.y, out.x,
+                   out.flags, User::WheelToPointer() ? 1 : 0);
+            fflush(stdout);
+            if (out.y || out.x) session.app->MouseScroll(out.y, out.x, out.flags);
+            return;
+        }
+        const auto step = host_wheel.Convert(up, right, User::CaptureOperation(0), User::GetForegroundWindow(),
+                                             double(scale), SDL_GetTicks64());
+        if (step.kind == HostWheelStep::Notches) session.app->MouseWheel(step.steps);
+        else if (step.kind == HostWheelStep::Scroll) session.app->MouseScroll(step.out.y, step.out.x, step.out.flags);
+    };
+    LinuxHost::focus_input = [&](bool value) {
+        if (!value) release_input();
+        X86::Application::HostActivation(value);
+    };
+    LinuxHost::machine_step = [&](const std::string &action, const std::string &value) {
+        // pause=1 stops the whole machine as the menu does, pause=0 lets it
+        // go on. Saved states and touch are not in this host.
+        if (action == "pause") { if (paused != (atoi(value.c_str()) != 0)) WindowShell::Perform("pause"); }
+        else fprintf(stderr, "Unknown Windows test input: %s\n", action.c_str());
+    };
+    LinuxHost::hold_steps = [&] { return !running; };
+    // The steps of the Linux host (tools/neo98_linux.cpp) that need the
+    // window. motion=x,y is the hand on the mouse at a point of the window.
+    // Its distance runs from the point where the guest's pointer was last
+    // put; motion=x,y,dx,dy names the distance too. It reaches the guest as a
+    // movement of the real mouse does, without the way through SDL's queue.
+    // windows=1 prints the work area and the guest windows that have a button
+    // on the taskbar; this host has no seamless view and says so.
+    LinuxHost::host_step = [&](const std::string &action, const std::string &value, int x, int y) {
+        if (action == "motion")
+        {
+            int window_x = 0, window_y = 0;
+            SDL_RenderLogicalToWindow(renderer.get(), float(last_mouse_x), float(last_mouse_y), &window_x, &window_y);
+            int at_x = x, at_y = y, distance_x = x - window_x, distance_y = y - window_y;
+            sscanf(value.c_str(), "%d,%d,%d,%d", &at_x, &at_y, &distance_x, &distance_y);
+            float canvas_x = 0, canvas_y = 0;
+            SDL_RenderWindowToLogical(renderer.get(), at_x, at_y, &canvas_x, &canvas_y);
+            if (!paused && !mouse_hold.released) deliver_motion(int(canvas_x), int(canvas_y), distance_x, distance_y);
+            return true;
+        }
+        if (action == "windows")
+        {
+            if (Gdi::RECT work{}; User::WorkArea(&work))
+                printf("NEO98 HOST seamless work=%d,%d,%d,%d\n", work.left, work.top, work.right, work.bottom);
+            printf("NEO98 HOST seamless items 0 mode=off native=0\n");
+            unsigned handles[User::WindowCapacity], count = 0;
+            if (User::WindowSnapshot(0, handles, User::WindowCapacity, count))
+                for (unsigned i = 0; i < count; ++i)
+                    if (User::IsVisible(handles[i]) && HostSeamless::TaskbarWindow(handles[i]))
+                        if (const auto title = HostSeamless::WindowTitle(handles[i]); !title.empty())
+                            printf("NEO98 HOST menu window id=%x title=%s\n", handles[i], title.c_str());
+            fflush(stdout);
+            return true;
+        }
+        return false;
+    };
+    struct ScriptEnd
+    {
+        ~ScriptEnd()
+        {
+            LinuxGtk::resize = nullptr;
+            LinuxHost::scroll_input = nullptr; LinuxHost::focus_input = nullptr;
+            LinuxHost::machine_step = nullptr; LinuxHost::hold_steps = nullptr; LinuxHost::host_step = nullptr;
+        }
+    } script_end;
+    // NEO98_HOST_DEADLINE=seconds ends the host after that time whatever the
+    // guest or a script does. NEO98_HOST_STATS=1 writes a line a second.
+    const char *deadline = getenv("NEO98_HOST_DEADLINE");
+    const char *stats = getenv("NEO98_HOST_STATS");
+    auto next_stats = start + std::chrono::seconds(1);
     // The folders behind the drives, and what the menu mounted since the start.
     std::unique_ptr<HostCdImage::Image> cd;
     std::vector<std::unique_ptr<HostVolume::Drive>> added_drives;
@@ -469,6 +590,32 @@ int main(int argc, char **argv)
         WindowShell::Post({WindowShell::Action::Open, 0, options.open_host});
     while (running && !interrupted && !session.Finished())
     {
+        if (deadline && *deadline &&
+            std::chrono::steady_clock::now() - start >= std::chrono::seconds(strtol(deadline, nullptr, 10)))
+        {
+            printf("NEO98 HOST deadline %s s reached\n", deadline);
+            fflush(stdout);
+            break;
+        }
+        // Without a screen nobody can close the window: as in the other
+        // hosts, this one ends when its first program has, whatever that
+        // started (the dummy driver of the tests).
+        if (headless && (session.app->Status() == X86::Application::Exited || session.app->Status() == X86::Application::Failed))
+            break;
+        if (stats && *stats && std::chrono::steady_clock::now() >= next_stats)
+        {
+            // The pictures presented through DirectDraw and the frames the
+            // mixer rendered, all and those that were not silence.
+            next_stats += std::chrono::seconds(1);
+            timespec used{};
+            clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &used);
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+            const long long cpu = used.tv_sec * 100ll + used.tv_nsec / 10000000;
+            printf("NEO98 HOST stats t=%lld.%02lld presents=%u sound=%llu audible=%llu cpu=%lld.%02lld\n",
+                   (long long)elapsed / 1000, ((long long)elapsed % 1000) / 10, session.app->HalPresents(),
+                   Sound::Shared().RenderedFrames(), Sound::Shared().AudibleFrames(), cpu / 100, cpu % 100);
+            fflush(stdout);
+        }
         SDL_Event event;
         while (SDL_PollEvent(&event))
         {
@@ -756,6 +903,12 @@ int main(int argc, char **argv)
         WindowShell::Update(shell_state);
 
         if (!paused) session.app->Pump(8);
+        // The script looks at the guest right after its turn, as in the Linux
+        // host: a thread that wakes at regular times (the multimedia timer's,
+        // every 20 ms once a sound has played) has just run then and sleeps.
+        // Asked before the turn it was due on most rounds, and no "idle" step
+        // of a script ever saw a quiet guest.
+        input.Pump(session, window.get());
         // The machine goes when ExitWindowsEx has run to its end (the hook),
         // or when the shell ended on WM_ENDSESSION of an ExitWindowsEx another
         // process runs.
@@ -793,11 +946,16 @@ int main(int argc, char **argv)
             texture.reset(SDL_CreateTexture(renderer.get(), SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, width, height));
             if (!texture) { fprintf(stderr, "SDL texture: %s\n", SDL_GetError()); return 1; }
             SDL_RenderSetLogicalSize(renderer.get(), width, height);
-            if (texture_width && !fullscreen)
+            if (width != framed_width || height != framed_height)
             {
-                int w = 0, h = 0;
-                window_size(width, height, w, h);
-                SDL_SetWindowSize(window.get(), w, h);
+                if (!fullscreen)
+                {
+                    int w = 0, h = 0;
+                    window_size(width, height, w, h);
+                    SDL_SetWindowSize(window.get(), w, h);
+                }
+                framed_width = width; framed_height = height;
+                say_window(false);
             }
             texture_width = width; texture_height = height;
             texture_dirty = true;

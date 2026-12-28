@@ -2,6 +2,10 @@
 """Host-test fixtures and explicit skips for optional inputs."""
 import argparse
 from pathlib import Path
+import sys
+
+if sys.platform == 'win32':
+    import windows_python  # noqa: E402,F401  what the tests take for granted of Python on POSIX
 
 
 def active_caption_pair(left, right):
@@ -63,7 +67,17 @@ def other_hosts_command():
     one VM per Mac. On Linux several hosts run side by side; the command
     lists none there."""
     import sys
+    if sys.platform == 'win32':
+        return [sys.executable, '-c', 'raise SystemExit(1)']    # Windows has no `false`
     return ['pgrep', '-x', 'neo98-host'] if sys.platform == 'darwin' else ['false']
+
+
+def process_list_command():
+    """The command that prints `pid name` of every process, for the tests
+    that look for another host before they start one. Only macOS needs the
+    answer (other_hosts_command); Windows has no ps and lists none."""
+    import sys
+    return [sys.executable, '-c', ''] if sys.platform == 'win32' else ['ps', '-axo', 'pid=,comm=']
 
 def skip(reason):
     print(f'SKIP: {reason}', flush=True)
@@ -204,3 +218,23 @@ def active_window_origin(pixel, width, height, frame=4):
                 return x - frame, y - frame
     return None
 
+
+def children_cpu_seconds(process=None):
+    """CPU seconds that finished children have used: all of them on POSIX,
+    where a test takes the difference around one child, and those of
+    `process` alone on Windows, which keeps no such sum."""
+    import sys
+    if sys.platform != 'win32':
+        import resource
+        usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+        return usage.ru_utime + usage.ru_stime
+    if process is None:
+        return 0.0
+    import ctypes
+    from ctypes import wintypes
+    times = (wintypes.FILETIME * 4)()
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    if not kernel32.GetProcessTimes(int(process._handle), *(ctypes.byref(stamp) for stamp in times)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return sum((stamp.dwHighDateTime << 32 | stamp.dwLowDateTime) / 1e7 for stamp in times[2:])

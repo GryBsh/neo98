@@ -19,6 +19,18 @@ import venv
 
 ROOT = Path(__file__).resolve().parent
 BUILD = ROOT / "build"
+# The clang configuration that carries the POSIX layer of the Windows port:
+# its folder (the file "current" names the subfolder in use) and its name
+# there, for clang looks for a file named after its target.
+HOST_LAYER = BUILD / "native-app/host-layer"
+HOST_LAYER_CONFIG = "x86_64-w64-windows-gnu.cfg"
+
+
+if sys.platform == "win32":
+    # What the tools and the tests take for granted of Python on POSIX:
+    # tools/windows_python.py gives it to every program that imports this one.
+    sys.path.append(str(ROOT / "tools"))
+    import windows_python    # noqa: E402,F401
 # Imported originals and generated assets are shared; host logs and
 # test results go here, so a second checkout can keep its own with
 # NEO98_OUTPUT_DIR without re-importing anything.
@@ -61,10 +73,16 @@ def analysis_python():
     if sys.platform == "win32":
         # The Python of MSYS2 gets these modules from pacman, built for it
         # (docs/WINDOWS-HOST.md); pip has no packages for that Python.
-        if subprocess.run([sys.executable, "-c", "import " + modules], capture_output=True).returncode:
+        # unicorn.Uc: the folder unicorn/ of the checkout imports as an empty
+        # package of that name when the module itself is missing.
+        if subprocess.run([sys.executable, "-c", "import " + modules + "; unicorn.Uc"], capture_output=True).returncode:
             raise RuntimeError("Missing Python modules. In MSYS2 UCRT64: pacman -S mingw-w64-ucrt-x86_64-python-pefile "
                                "mingw-w64-ucrt-x86_64-python-pillow mingw-w64-ucrt-x86_64-python-capstone "
-                               "mingw-w64-ucrt-x86_64-unicorn")
+                               "mingw-w64-ucrt-x86_64-python-unicorn")
+        # The tests start build/analysis-venv/bin/python and find the checkout
+        # by that folder. Here it is an environment over the packages of MSYS2.
+        if not (environment / "bin/python.exe").is_file():
+            subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", str(environment)], check=True)
         return Path(sys.executable)
     probe = subprocess.run([str(python), "-c", "import " + modules],
                            capture_output=True) if python.exists() else None
@@ -328,6 +346,23 @@ def tool_environment():
     env = os.environ.copy()
     # Tests and tools play no sound; the user hears only `neo98.py run`.
     env.setdefault("SDL_AUDIODRIVER", "dummy")
+    if sys.platform == "win32":
+        # clang of MSYS2 UCRT64 comes without the runtimes of the address and
+        # the undefined behaviour sanitizer (only the CLANG64 environment has
+        # them), so a link with them fails. The tests name the flag
+        # themselves; clang takes it off its own command line here. "#" keeps
+        # it from printing the change with every call.
+        options = "# x-fsanitize=address,undefined x-fno-sanitize-recover=all"
+        # The POSIX layer for every program compiled for this PC
+        # (native_app.host_layer_config). The variable takes words, so a
+        # path with a blank in it cannot be named here.
+        try:
+            layer = HOST_LAYER / (HOST_LAYER / "current").read_text(encoding="utf-8").strip()
+        except OSError:
+            layer = None
+        if layer and (layer / HOST_LAYER_CONFIG).is_file() and not any(map(str.isspace, layer.as_posix())):
+            options += " +--config-user-dir=" + layer.as_posix()
+        env.setdefault("CCC_OVERRIDE_OPTIONS", options)
     candidates = []
     if env.get("NEO98_LLVM_BIN"):
         candidates.append(env["NEO98_LLVM_BIN"])
@@ -338,6 +373,11 @@ def tool_environment():
                    "/usr/local/opt/llvm/bin", "/usr/local/opt/lld/bin"]
     # build_fast also installs this PATH for generators. Keep repeated calls
     # stable so an unchanged compiler environment can reuse native objects.
+    if sys.platform == "win32":
+        # A program a test links against Unicorn finds the DLL through the
+        # search path: Windows has no rpath. Neo98's own build comes first
+        # (tools/build_unicorn_host.py); beside the hosts lies a copy.
+        candidates.insert(0, str(BUILD / "unicorn-host/lib"))
     env["PATH"] = os.pathsep.join(dict.fromkeys(
         candidates + env.get("PATH", "").split(os.pathsep)))
     for tool in ["git", "make", "clang", "clang++", "ld.lld", "llvm-ar",

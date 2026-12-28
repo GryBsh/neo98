@@ -51,7 +51,7 @@ def main():
     exe.write_bytes(raw)
     for engine in args.cpu or test_engines():
         guard()
-        active = subprocess.run(['ps', '-axo', 'pid=,comm='], capture_output=True,
+        active = subprocess.run(__import__('test_support').process_list_command(), capture_output=True,
                                 text=True, stdin=subprocess.DEVNULL)
         active.check_returncode()
         hosts = [row for row in active.stdout.splitlines() if row.split() and Path(row.split()[-1]).name in ('neo98-host', 'sweep-before-b6279')]

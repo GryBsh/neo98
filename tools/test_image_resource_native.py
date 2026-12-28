@@ -62,7 +62,7 @@ def test(source_root=ROOT):
   cached = dict(zip(['fiber.S'] + runtime_sources(), runtime_objects(content=True)))
   units = [str(cached['fiber.S']), *[str(cached[s]) for s in sources]]
  else:
-  units = [str(source_root/('src/fiber_x86_64.S' if __import__('platform').machine() == 'x86_64' else 'src/fiber_aarch64.S')), *[str(source_root/'src'/f'{s}.cpp') for s in sources]]
+  units = [str(source_root/('src/'+_native_app().fiber_source().name)), *[str(source_root/'src'/f'{s}.cpp') for s in sources]]
  compiled=subprocess.run(['clang++','-std=c++17','-O1','-g','-fsanitize=address,undefined', *_native_app().engine_flags(),*_runner_windows().FLAGS,str(source),*units,*_engine_link_extra(), *_native_app().unicorn_link(library),'-o',str(binary)],env=env,capture_output=True,text=True);(OUT/'native-build.log').write_text(compiled.stdout+compiled.stderr)
  if compiled.returncode:print(compiled.stdout+compiled.stderr)
  compiled.check_returncode()

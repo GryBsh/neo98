@@ -92,8 +92,11 @@ def compare(binary, out, seed, operations, keep=False):
     shutil.rmtree(work, ignore_errors=True)
     make_tree(work / 'start', seed)
     subprocess.run([str(binary), 'prepare', str(work / 'start')], check=True, capture_output=True)
+    # Both copies keep the times of the start tree (-p): the listings compare
+    # the write times, in the two seconds of a FAT time, and a copy made a
+    # moment after the other may lie in the next two.
     for name in ('plain', 'base'):
-        subprocess.run(['cp', *(['-c'] if __import__('sys').platform == 'darwin' else ['--reflink=auto']), '-R', str(work / 'start'), str(work / name)], check=True)
+        subprocess.run(['cp', *(['-c'] if __import__('sys').platform == 'darwin' else ['--reflink=auto']), '-R', '-p', str(work / 'start'), str(work / name)], check=True)
     before = digest(work / 'base')
     # Every second seed copies up without the block clone of APFS, as a
     # medium does that has none.

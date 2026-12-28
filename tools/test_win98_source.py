@@ -44,7 +44,7 @@ class Sources(unittest.TestCase):
         before = path.read_bytes()
         with source.installation_iso(path) as iso:
             self.assertEqual(iso.read_bytes(), self.payload)
-            self.assertEqual(list(iso.parent.iterdir()), [iso])
+            self.assertEqual([path.resolve() for path in iso.parent.iterdir()], [iso.resolve()])
         self.assertFalse(iso.parent.exists())
         self.assertEqual(path.read_bytes(), before)
 
@@ -108,7 +108,7 @@ class Sources(unittest.TestCase):
                        check=True, capture_output=True, timeout=20)
         with source.installation_iso(archive) as iso:
             self.assertEqual(iso.read_bytes(), self.payload)
-            self.assertEqual(list(iso.parent.iterdir()), [iso])
+            self.assertEqual([path.resolve() for path in iso.parent.iterdir()], [iso.resolve()])
         self.assertFalse(iso.parent.exists())
 
     def test_helper_output_limit_stops_decoder(self):

@@ -36,6 +36,15 @@ import time
 import unicodedata
 from pathlib import Path
 
+if sys.platform == 'win32':
+    # What the tools take for granted of Python on POSIX. The setup package
+    # of the Mac or of Linux does not carry the file, and a test imports that
+    # package here; a package for Windows has to carry it.
+    try:
+        import windows_python  # noqa: E402,F401
+    except ImportError:
+        pass
+
 ROOT = Path(__file__).resolve().parents[1]
 FOLDER = Path(os.environ.get("NEO98_WIN98_ROOT") or ROOT / "build/win98-c")
 MARKER = ".neo98-setup.json"

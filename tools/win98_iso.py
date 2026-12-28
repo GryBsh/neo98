@@ -371,20 +371,39 @@ def _extract(cabinet, filename, expected_size):
 def _extract_to_folder(cabinet, filename, expected_size):
     """_extract on Windows. The standard output of cabextract is a text stream
     there (every byte 10 leaves as 13 10), and select() takes sockets only, so
-    the file goes into a private folder; the timeout bounds what it writes.
+    the file goes into a private folder, which is watched for the same limits.
     That folder is the working directory: cabextract cannot create "J:/..."."""
     with tempfile.TemporaryDirectory(prefix='neo98-cabinet-') as folder:
-        try:
-            result = subprocess.run(['cabextract', '-q', '-F', filename, str(Path(cabinet).resolve())],
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                                    cwd=folder, timeout=EXTRACT_TIMEOUT)
-        except FileNotFoundError:
-            _fail('cabextract is required to validate this ISO')
-        except subprocess.TimeoutExpired:
-            _fail(f'Cabinet extraction timed out for {filename}')
-        files = [path for path in Path(folder).rglob('*') if path.is_file()]
-        if result.returncode or len(files) != 1 or files[0].stat().st_size != expected_size:
-            detail = result.stderr.decode('utf-8', 'replace').strip()[:500]
+        output, notes = Path(folder, 'output'), Path(folder, 'errors')
+        output.mkdir()
+        with notes.open('wb') as errors:
+            try:
+                process = subprocess.Popen(
+                    ['cabextract', '-q', '-F', filename, str(Path(cabinet).resolve())],
+                    stdout=subprocess.DEVNULL, stderr=errors, cwd=output)
+            except FileNotFoundError:
+                _fail('cabextract is required to validate this ISO')
+            deadline = time.monotonic() + EXTRACT_TIMEOUT
+            try:
+                while True:
+                    try:
+                        status = process.wait(timeout=.05)
+                    except subprocess.TimeoutExpired:
+                        status = None
+                    files = [path for path in output.rglob('*') if path.is_file()]
+                    if (sum(path.stat().st_size for path in files) > expected_size or
+                            notes.stat().st_size > 65536):
+                        _fail(f'Cabinet extraction exceeded limits for {filename}')
+                    if status is not None:
+                        break
+                    if time.monotonic() >= deadline:
+                        _fail(f'Cabinet extraction timed out for {filename}')
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                process.wait()
+        if status or len(files) != 1 or files[0].stat().st_size != expected_size:
+            detail = notes.read_bytes().decode('utf-8', 'replace').strip()[:500]
             _fail(f'Cannot extract {filename}: truncated/missing cabinet data. {detail}')
         return files[0].read_bytes()
 

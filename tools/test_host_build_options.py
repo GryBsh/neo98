@@ -72,7 +72,7 @@ class HostBuildOptions(unittest.TestCase):
 
     def test_unsupported_architecture_rejected(self):
         self.host('linux', 'aarch64')
-        with self.assertRaisesRegex(RuntimeError, 'macOS ARM64 or Linux x86_64'):
+        with self.assertRaisesRegex(RuntimeError, 'macOS ARM64, Linux x86_64 or Windows x86_64'):
             options.resolve()
 
     def test_build_only_forwards_options(self):

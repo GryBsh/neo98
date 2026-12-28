@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -100,10 +101,35 @@ def private_name(binary):
     return binary.parent / f'.{binary.name}.{os.getpid()}'
 
 
+def put_program(fresh, target):
+    """os.replace for a program or a library beside it. Windows neither
+    replaces nor deletes the file of a program that runs, as a test does
+    while another builds, but it renames it: the old file moves aside, and a
+    later build removes it once nothing runs from it."""
+    fresh, target = Path(fresh), Path(target)
+    if sys.platform != 'win32':
+        os.replace(fresh, target)
+        return
+    for old in target.parent.glob(f'.{target.name}.*.old'):
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    try:
+        os.replace(fresh, target)
+    except PermissionError:
+        os.replace(target, target.with_name(f'.{target.name}.{os.getpid()}.{time.monotonic_ns()}.old'))
+        os.replace(fresh, target)
+
+
 def fiber_source():
     if windows_x64():
         return ROOT / 'src/fiber_x86_64_windows.S'
     return ROOT / ('src/fiber_x86_64.S' if native_x64() else 'src/fiber_aarch64.S')
+
+
+HOST_LAYER_FLAGS = ['-D_FILE_OFFSET_BITS=64', '-D_WIN32_WINNT=0x0A00']
+HOST_LAYER_LIBRARIES = ['-lws2_32', '-liphlpapi']
 
 
 def host_layer_objects(cache):
@@ -113,10 +139,54 @@ def host_layer_objects(cache):
     without the layer's own headers, against the real ones of Windows."""
     if not windows_x64():
         return []
+    return [*host_layer_functions(cache), windows_resources()]
+
+
+def host_layer_functions(cache):
     from native_build import compile_objects
-    return [*compile_objects(ROOT, sorted((ROOT / 'tools/host_windows').glob('posix_*.cpp')),
-                             ['-std=c++17', '-O2', '-g', '-D_FILE_OFFSET_BITS=64', '-D_WIN32_WINNT=0x0A00'],
-                             neo98.tool_environment(), cache), windows_resources()]
+    return compile_objects(ROOT, sorted((ROOT / 'tools/host_windows').glob('posix_*.cpp')),
+                           ['-std=c++17', '-O2', '-g', *HOST_LAYER_FLAGS, '--no-default-config'],
+                           neo98.tool_environment(), cache)
+
+
+def host_layer_config():
+    """Give every compile for this PC the POSIX layer, also one that names
+    none of it: many tests call clang++ themselves, with the flags of a POSIX
+    system. clang reads a configuration file named after its target from the
+    folder that neo98.tool_environment names once the file is there. So the
+    layer reaches a program for this PC and none for the guest, and
+    --no-default-config keeps it from a file that wants the real headers of
+    Windows. A "$" line is for links only, after the files of the command.
+    The stack is that of Linux and macOS, where a test keeps the whole
+    machine on it; Windows gives a program 1 MiB.
+    Each build and the test runner call this first, so that the result does
+    not depend on what ran before. The folder is named after the text of the
+    file: the object cache knows a compile by its environment, which names
+    that folder."""
+    if not windows_x64():
+        return
+    top = neo98.HOST_LAYER
+    top.mkdir(parents=True, exist_ok=True)
+    objects = host_layer_functions(ROOT / 'build/native-app/object-cache-fast')
+    archive, fresh = top / 'libneo98posix.a', top / f'.libneo98posix.{os.getpid()}.a'
+    try:
+        subprocess.run(['llvm-ar', 'rcsD', str(fresh), *map(str, objects)], check=True,
+                       env=neo98.tool_environment())
+        if not archive.is_file() or archive.read_bytes() != fresh.read_bytes():
+            os.replace(fresh, archive)
+    finally:
+        fresh.unlink(missing_ok=True)
+    lines = ['# Written by tools/native_app.py (host_layer_config).', *HOST_LAYER_FLAGS,
+             f'"-I{(ROOT / "tools/host_windows/posix").as_posix()}"', f'"${archive.as_posix()}"',
+             *('$' + library for library in HOST_LAYER_LIBRARIES), '$-Wl,--stack,8388608']
+    text = '\n'.join(lines) + '\n'
+    name = hashlib.sha256(text.encode()).hexdigest()[:12]
+    for file, content in ((top / name / neo98.HOST_LAYER_CONFIG, text), (top / 'current', name + '\n')):
+        if not file.is_file() or file.read_text(encoding='utf-8') != content:
+            file.parent.mkdir(exist_ok=True)
+            fresh = file.parent / f'.{file.name}.{os.getpid()}'
+            fresh.write_text(content, encoding='utf-8', newline='\n')
+            os.replace(fresh, file)
 
 
 def windows_resources():
@@ -141,7 +211,7 @@ def windows_resources():
     temporary = out / f'.{os.getpid()}.resources.o'
     subprocess.run(['llvm-windres', str(script), '-O', 'coff', '-o', str(temporary)], cwd=ROOT,
                    env=neo98.tool_environment(), check=True)
-    os.replace(temporary, target)
+    put_program(temporary, target)
     mark.write_text(stamp)
     return target
 
@@ -151,21 +221,23 @@ def engine_link_flags(library):
     if windows_x64():
         # One program file that needs nothing of MSYS2 at run time: the C++
         # runtime and winpthreads are linked in. Unicorn stays a DLL.
-        return ['-fuse-ld=lld', '-static', '-lws2_32', '-liphlpapi']
+        return ['-fuse-ld=lld', '-static', *HOST_LAYER_LIBRARIES]
     return ['-Wl,-rpath,' + str(library.parent)] if library else ['-ldl', '-pthread']
 
 
-def engine_runtime(binary, library):
+def engine_runtime(binary, library, linked=None):
     """Put what the runner loads when it starts beside it: on Windows the
-    Unicorn DLL, which has no rpath to be found by."""
+    Unicorn DLL, which has no rpath to be found by. `linked` is the file a
+    link has just written and not yet given the name `binary`, which on a
+    first build is the only one there is."""
     if not windows_x64() or library is None:
         return
     source, target = library.parent / 'libunicorn.dll', Path(binary).parent / 'libunicorn.dll'
     if not target.is_file() or target.read_bytes() != source.read_bytes():
         temporary = target.parent / f'.{os.getpid()}.libunicorn.dll'
         shutil.copyfile(source, temporary)
-        os.replace(temporary, target)
-    windows_dependencies(binary)
+        put_program(temporary, target)
+    windows_dependencies(binary, image=linked)
 
 
 def windows_prefix():
@@ -174,17 +246,18 @@ def windows_prefix():
     return Path(compiler).resolve().parent.parent
 
 
-def windows_dependencies(binary, loaded=()):
+def windows_dependencies(binary, loaded=(), image=None):
     """Put every DLL of MSYS2 beside `binary` that it needs to start outside
     an MSYS2 shell: what the program imports, what `loaded` (DLLs beside it
     that are opened by name while it runs) import, and what those import in
     turn. Unicorn is built with gcc and brings libgcc_s_seh-1.dll and
     libwinpthread-1.dll along. A DLL of Windows is in no folder of MSYS2 and
     stays where it is. The Unicorn beside the program is Neo98's own build,
-    never the one MSYS2 has under the same name."""
+    never the one MSYS2 has under the same name. `image` is the program's
+    file while it does not have its name yet."""
     environment = neo98.tool_environment()
     folder, source = Path(binary).parent, windows_prefix() / 'bin'
-    pending, seen = [Path(binary), *(folder / Path(name).name for name in loaded)], set()
+    pending, seen = [Path(image or binary), *(folder / Path(name).name for name in loaded)], set()
     while pending:
         file = pending.pop()
         if file.name.lower() in seen:
@@ -223,7 +296,7 @@ def beside(binary, files):
             continue
         temporary = target.parent / f'.{os.getpid()}.{source.name}'
         shutil.copy2(source, temporary)
-        os.replace(temporary, target)
+        put_program(temporary, target)
 
 
 def build_windows_host(name, replaced, sanitized):
@@ -231,6 +304,7 @@ def build_windows_host(name, replaced, sanitized):
     build_fast with SDL2 and the Win32 part of the window
     (tools/host_windows/window_shell.cpp), which is compiled without the
     POSIX layer. docs/WINDOWS-HOST.md."""
+    host_layer_config()
     if sanitized:
         raise RuntimeError('The Windows host has no sanitizer build')
     from native_build import compile_objects
@@ -252,7 +326,7 @@ def build_windows_host(name, replaced, sanitized):
         libraries.append(str(loader))
         runtime = [*runtime, shaderc]
     shell = compile_objects(ROOT, [ROOT / 'tools/host_windows/window_shell.cpp'],
-                            ['-std=c++17', '-O2', '-g', '-D_WIN32_WINNT=0x0A00', *cflags],
+                            ['-std=c++17', '-O2', '-g', '-D_WIN32_WINNT=0x0A00', '--no-default-config', *cflags],
                             neo98.tool_environment(), ROOT / 'build/native-app/object-cache-fast')
     # -mwindows: no console window opens with the program; started from a
     # terminal it writes there (WindowShell::Console).
@@ -260,6 +334,18 @@ def build_windows_host(name, replaced, sanitized):
                         extra_inputs=[*shell, *(vulkan_objects() if with_vulkan else [])], replaced=replaced)
     beside(binary, runtime)
     windows_dependencies(binary, runtime)
+    # The tests name the host build/native-app/neo98-host, as it is called on
+    # the other systems, and read that file. It is a second name of the same
+    # file; Windows starts a program whatever its name ends in.
+    plain = binary.with_suffix('')
+    if not plain.is_file() or not os.path.samefile(plain, binary):
+        fresh = private_name(plain)
+        fresh.unlink(missing_ok=True)
+        try:
+            os.link(binary, fresh)
+        except OSError:
+            shutil.copy2(binary, fresh)
+        put_program(fresh, plain)
     return binary
 
 
@@ -343,6 +429,8 @@ def cached_runner(binary, flags, compile_flags, source, inputs, link_flags, env,
               *sorted(Path(env.get('NEO98_STATE_RULES') or ROOT / 'src/state_rules').glob('*'))]
     if sys.platform == 'darwin':
         files.append(ROOT / 'tools/arm64_hypervisor.entitlements')
+    if windows_x64():
+        files.append(neo98.HOST_LAYER / 'libneo98posix.a')    # on no link line: clang's configuration names it
     key = _identity({'flags': flags, 'compile_flags': compile_flags,
                      'link_flags': list(map(str, link_flags)), 'inputs': list(map(str, inputs)),
                      'environment': build_environment(env), 'response_files': _response_files([*flags, *map(str, link_flags)], ROOT),
@@ -395,7 +483,7 @@ def retain_layout(layout):
     target = directory / (identity + '.layout')
     temporary = directory / f'.{identity}.{os.getpid()}'
     shutil.copyfile(layout, temporary)
-    os.replace(temporary, target)
+    put_program(temporary, target)
 
 
 def sign_for_hypervisor(binary):
@@ -566,6 +654,9 @@ def unicorn_link(library):
     if native_x64():
         return ['-ldl', '-pthread']
     if windows_x64():
+        # The tests name the library of the Python package of the other
+        # systems; here it is the one the hosts link.
+        library = unicorn_library()
         return [str(library), *engine_link_flags(library)]
     return [str(library), '-Wl,-rpath,' + str(Path(library).parent)]
 
@@ -619,6 +710,7 @@ def object_directory(content=False):
 
 
 def build_test(source, name, *, prepare_assets=True, dos_vm=False, vulkan=None):
+    host_layer_config()
     # Sources include generated headers. Materialise the cheap ones even when
     # the caller asked to skip the generators, otherwise the compile fails and
     # the caller silently keeps whatever runner was built last.
@@ -658,7 +750,7 @@ def build_test(source, name, *, prepare_assets=True, dos_vm=False, vulkan=None):
     temporary = private_name(binary)
     link_runner(FLAGS, [*stamp_flags(FLAGS), *gpu_flags], source, [*objects, *metal, *extra, library],
                 [*engine_link_flags(library), *frameworks], temporary, env)
-    os.replace(temporary, binary)
+    put_program(temporary, binary)
     engine_runtime(binary, library)
     return binary
 
@@ -669,7 +761,7 @@ if windows_x64():
     # add what POSIX has and Windows lacks (docs/WINDOWS-HOST.md). The
     # sanitizers stay out: the layer replaces free(), which the address
     # sanitizer of Windows has to replace itself.
-    WINDOWS_FLAGS = ['-D_FILE_OFFSET_BITS=64', '-D_WIN32_WINNT=0x0A00', '-Itools/host_windows/posix']
+    WINDOWS_FLAGS = [*HOST_LAYER_FLAGS, '-Itools/host_windows/posix']
     FLAGS = [flag for flag in FLAGS if not flag.startswith('-fsanitize')] + WINDOWS_FLAGS
     FAST_FLAGS += WINDOWS_FLAGS
 if native_x64():
@@ -796,6 +888,7 @@ def build_fast(source, name, *, compile_flags=(), link_flags=(), extra_inputs=()
     The objects are shared with build_host through object-cache-fast.
     replaced: {name of a source of src/: a changed copy of it}, as in build_host.
     """
+    host_layer_config()
     replaced = replaced or {}
     hives_only = source in ('neo98_linux.cpp', 'neo98_cli.cpp', 'neo98_kms.cpp', 'neo98_windows.cpp')
     # The headless probe of the tests and the runner of the Linux session's
@@ -853,7 +946,7 @@ def build_fast(source, name, *, compile_flags=(), link_flags=(), extra_inputs=()
                        if windows_x64() else
                        [*engine_link_flags(library), *frameworks, *map(str, objects), *link_flags], env,
                        out / 'object-cache-fast', sidecars) as temporary:
-        engine_runtime(binary, library)
+        engine_runtime(binary, library, temporary)
         if temporary is None:
             return binary
         if native_x64():
@@ -869,14 +962,14 @@ def build_fast(source, name, *, compile_flags=(), link_flags=(), extra_inputs=()
             try:
                 found = state_guards(temporary, env, output=layout) if source == 'neo98_linux.cpp' else []
                 if layout.exists() and not found: retain_layout(layout)
-                os.replace(temporary, binary)
+                put_program(temporary, binary)
                 os.replace(manifest, Path(str(binary) + '.objects.json'))
                 if layout.exists() and not found: os.replace(layout, Path(str(binary) + '.layout'))
                 if source == 'neo98_linux.cpp': state_problems(binary, found)
             finally:
                 temporary.unlink(missing_ok=True); manifest.unlink(missing_ok=True); layout.unlink(missing_ok=True)
         else:
-            os.replace(temporary, binary)
+            put_program(temporary, binary)
     return binary
 
 
@@ -1023,7 +1116,7 @@ def build_host(source='neo98_host.cpp', name='neo98-host', replaced=None, saniti
                 if problems.exists():
                     os.replace(problems, Path(str(binary) + '.layout-problems'))
                     Path(str(binary) + '.layout').unlink(missing_ok=True)
-            os.replace(temporary, binary)
+            put_program(temporary, binary)
     if name == 'neo98-host':
         build_dock_helper(out, env)
     return binary
@@ -1151,7 +1244,7 @@ def build_dock_helper(out, env):
     temporary = out / f'.neo98-dock-helper.{os.getpid()}'
     subprocess.run(['clang++', '-std=c++17', '-O2', '-fobjc-arc', str(source), '-framework', 'AppKit',
                     '-o', str(temporary)], cwd=ROOT, env=env, check=True)
-    os.replace(temporary, binary)
+    put_program(temporary, binary)
     return binary
 
 

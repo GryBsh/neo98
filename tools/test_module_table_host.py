@@ -42,7 +42,10 @@ def main():
         folder = out / cpu
         try:
             with machine(folder) as drive:
-                log = host(folder, drive, r'E:\MODTABLE.EXE', seconds=60, extra=('--drive-readonly', 'E=' + str(out)))
+                # The host leaves when the program ends; the time is only the
+                # limit. 60 seconds ran out at 575 of the 600 loads where
+                # Unicorn runs the guest and other tests ran beside this one.
+                log = host(folder, drive, r'E:\MODTABLE.EXE', seconds=180, extra=('--drive-readonly', 'E=' + str(out)))
         finally:
             (folder / 'c.registry').unlink(missing_ok=True)
         ended = [line for line in log.splitlines() if 'NEO98 HOST exited' in line]

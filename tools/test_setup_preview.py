@@ -36,6 +36,20 @@ def decode_png(path):
     return width, height, rows
 
 
+def reaped(child, message):
+    """A finished child must not stay behind as a zombie of this process.
+    Windows has none: there the return code is the whole proof."""
+    assert child.returncode is not None, message
+    if sys.platform == 'win32':
+        return
+    try:
+        os.waitpid(child.pid, os.WNOHANG)
+    except ChildProcessError:
+        pass
+    else:
+        raise AssertionError(message)
+
+
 def main():
     assert shutil.disk_usage('.').free >= 8 * 1024**3, 'Need at least 8 GiB free before testing'
     with tempfile.TemporaryDirectory(prefix='neo98-preview-') as directory:
@@ -64,7 +78,8 @@ def main():
                 assert time.monotonic() - before < 1, 'OCR blocks live frames'
                 assert not live.pending.exists()
                 assert len(list(work.iterdir())) == 3, 'Frame history grew'
-                assert preview.stat().st_mode & 0o777 == 0o600
+                # Windows keeps no owner-only bit: the folder's access list decides there.
+                assert preview.stat().st_mode & 0o777 == (0o666 if sys.platform == 'win32' else 0o600)
                 release.set()
                 live.future.result(timeout=2)
                 assert 'user information' in live.text()
@@ -132,12 +147,7 @@ def main():
                 assert len(children) == 2, 'Cancellation started another OCR pass'
                 for child in children:
                     assert child.returncode is not None, 'Child was not reaped'
-                    try:
-                        os.waitpid(child.pid, os.WNOHANG)
-                    except ChildProcessError:
-                        pass
-                    else:
-                        raise AssertionError('Child still belongs to the parent')
+                    reaped(child, 'Child still belongs to the parent')
                 assert not list(work.glob('*.ppm')), 'Cancellation retained private OCR images'
                 assert not preview.exists() and not preview.with_name(preview.name + '.tmp').exists()
             finally:
@@ -164,12 +174,7 @@ def main():
                 assert time.monotonic() - before < 2, 'close waits for OCR timeout'
                 assert len(children) == 1 and children[0].returncode is not None
                 assert list(work.iterdir()) == [], 'close retained private screenshots'
-                try:
-                    os.waitpid(children[0].pid, os.WNOHANG)
-                except ChildProcessError:
-                    pass
-                else:
-                    raise AssertionError('close did not reap OCR')
+                reaped(children[0], 'close did not reap OCR')
             finally:
                 for child in children:
                     if child.poll() is None:

@@ -75,8 +75,11 @@ def old_pc(root):
 
 def main():
     out = ROOT / 'build/short-name-import'
-    shutil.rmtree(out, ignore_errors=True)
     drive = out / 'C'
+    if (drive / 'Programme/No witness a.txt').exists():
+        # Left read-only by an earlier run, and Windows deletes no such file.
+        os.chmod(drive / 'Programme/No witness a.txt', 0o644)
+    shutil.rmtree(out, ignore_errors=True)
     old_pc(drive)
     os.chmod(drive / 'Programme/No witness a.txt', 0o444)
     assert names.disk_names(drive) is None, 'not a FAT disk'

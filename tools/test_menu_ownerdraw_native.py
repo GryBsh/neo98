@@ -57,7 +57,7 @@ def test(source_root=ROOT):
  # in the hosts (tools/runner_windows.py).
  windows,font=runner_windows.prepare(OUT)
  compiled=subprocess.run(['clang++','-std=c++17','-O1','-g','-fsanitize=address,undefined', *_native_app().engine_flags(),*runner_windows.FLAGS,str(source),
-                          str(source_root/('src/fiber_x86_64.S' if __import__('platform').machine() == 'x86_64' else 'src/fiber_aarch64.S')),
+                          str(source_root/('src/'+_native_app().fiber_source().name)),
                           *[str(source_root/'src'/f'{s}.cpp')for s in sources],*_engine_link_extra(), *_native_app().unicorn_link(library),'-o',str(binary)],
                          env=env,capture_output=True,text=True)
  (OUT/'native-build.log').write_text(compiled.stdout+compiled.stderr)

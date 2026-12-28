@@ -73,7 +73,11 @@ int main(int argc, char **argv)
     assert(User::PointerOwner() == app && before > 0);
     const int go = 1;
     assert(app->Store(Records + 8, &go, 4));
-    for (unsigned n = 0; n < 40000 && record[1] != 2; ++n) {
+    // The child lives 200 ms of the machine's clock, and a Pump with nothing
+    // to run comes back at once: the wait goes by that clock, not by a count
+    // of rounds, which a fast host is through with before the child ends.
+    const unsigned long long limit = X86::Application::Now() + 20000000ull;
+    while (record[1] != 2 && X86::Application::Now() < limit) {
         app->Pump(8);
         assert(app->Status() != X86::Application::Failed);
         app->Read(Records, record, sizeof record);

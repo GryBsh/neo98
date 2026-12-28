@@ -394,8 +394,15 @@ class Session
         // A program path with a space is its own quoted command line, as on
         // macOS: an MFC program reads the rest of an unquoted one as a file.
         std::string command = options.command;
-        if (command.empty() && options.exe.find(' ') != std::string::npos) command = "\"" + options.exe + "\"";
-        const bool started = app->Start(exe.data(), exe.size(), font.data(), font.size(), options.exe.c_str(),
+        std::string name = options.exe;
+#ifdef _WIN32
+        // A program read from a file of the PC has that file's path on drive
+        // C: for its name, as on the other systems, where such a path starts
+        // with a slash; here the PC's own drive letter comes off first.
+        if (!SystemTreeHost::GuestPath(name.c_str()) && name.size() > 2 && name[1] == ':') name.erase(0, 2);
+#endif
+        if (command.empty() && name.find(' ') != std::string::npos) command = "\"" + name + "\"";
+        const bool started = app->Start(exe.data(), exe.size(), font.data(), font.size(), name.c_str(),
                                       command.empty() ? nullptr : command.c_str());
         if (!started) fprintf(stderr, "Guest startup failed: %s\n", app->Error());
         else

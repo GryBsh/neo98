@@ -25,6 +25,7 @@ extern "C"
 {
 int neo98_posix_error(unsigned long windows_error);
 void __cdecl _free_base(void *block);
+void *__cdecl _malloc_base(size_t bytes);
 int open(const char *path, int flags, ...);
 }
 
@@ -55,7 +56,27 @@ std::string Narrow(const wchar_t *text)
 // almost every other free the lock.
 constexpr size_t AlignedPage = 4096;
 SRWLOCK aligned_lock = SRWLOCK_INIT;
-std::unordered_set<void *> *aligned_blocks;
+// The set's own memory goes around free below. free asks the set under the
+// lock, and the set releases a node or its table from inside that question:
+// when such a block began on a page, free asked the set once more, waited
+// for the lock its own thread held, and the host stood still for good. That
+// happened about once in some hundred starts of a guest program.
+template <class T> struct RuntimeMemory
+{
+    using value_type = T;
+    RuntimeMemory() = default;
+    template <class U> RuntimeMemory(const RuntimeMemory<U> &) {}
+    T *allocate(size_t count)
+    {
+        if (void *block = _malloc_base(count * sizeof(T))) return static_cast<T *>(block);
+        throw std::bad_alloc();
+    }
+    void deallocate(T *block, size_t) { _free_base(block); }
+    template <class U> bool operator==(const RuntimeMemory<U> &) const { return true; }
+    template <class U> bool operator!=(const RuntimeMemory<U> &) const { return false; }
+};
+using AlignedBlocks = std::unordered_set<void *, std::hash<void *>, std::equal_to<void *>, RuntimeMemory<void *>>;
+AlignedBlocks *aligned_blocks;
 
 // The processes posix_spawn started, by their number.
 std::mutex children_lock;
@@ -100,6 +121,15 @@ __attribute__((constructor(101))) void StartLayer()
     _setmode(0, _O_BINARY);
     _setmode(1, _O_BINARY);
     _setmode(2, _O_BINARY);
+    // A sleep of a millisecond takes about a millisecond, as on the other
+    // systems. Windows rounds every wait up to its timer period, 15.6 ms
+    // unless a program asks for less, and the hosts and the runners of the
+    // tests sleep 1 ms at a time while the guest idles: a guest that counts
+    // on its clock (a double click, a time limit) ran out of time.
+    if (const HMODULE winmm = LoadLibraryW(L"winmm.dll"))
+        if (const auto period = reinterpret_cast<unsigned (WINAPI *)(unsigned)>(
+                reinterpret_cast<void *>(GetProcAddress(winmm, "timeBeginPeriod"))))
+            period(1);
     // A descriptor that is not open is an error the caller reads from errno.
     _set_invalid_parameter_handler([](const wchar_t *, const wchar_t *, const wchar_t *, unsigned, uintptr_t) {});
     // The home folder, with the slashes the hosts build their paths with.
@@ -140,7 +170,7 @@ void *neo98_posix_aligned_alloc(size_t alignment, size_t bytes)
     void *block = _aligned_malloc(bytes ? bytes : 1, alignment < AlignedPage ? AlignedPage : alignment);
     if (!block) { errno = ENOMEM; return nullptr; }
     AcquireSRWLockExclusive(&aligned_lock);
-    if (!aligned_blocks) aligned_blocks = new std::unordered_set<void *>;
+    if (!aligned_blocks) aligned_blocks = new AlignedBlocks;
     aligned_blocks->insert(block);
     ReleaseSRWLockExclusive(&aligned_lock);
     return block;

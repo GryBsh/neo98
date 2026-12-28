@@ -2,7 +2,6 @@
 """Private machines and serial, silent runs for the UI/clipboard regressions."""
 from contextlib import contextmanager
 from pathlib import Path
-import fcntl
 import os
 import shutil
 import subprocess
@@ -10,16 +9,19 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / 'tools')]
+import host_lock as fcntl  # flock on every host; Python has fcntl on macOS and Linux only
 import neo98
 
 
 @contextmanager
 def serial():
-    lock_path = os.environ.get('NEO98_TEST_LOCK', '/tmp/neo98-test.lock')
+    lock_path = os.environ.get('NEO98_TEST_LOCK', os.path.join(__import__('tempfile').gettempdir()
+                                                               if sys.platform == 'win32' else '/tmp', 'neo98-test.lock'))
     with open(lock_path, 'a') as lock:
         print('Waiting for the shared test lock', flush=True)
         fcntl.flock(lock, fcntl.LOCK_EX)
-        subprocess.run(['df', '-h', ('/System/Volumes/Data' if __import__('sys').platform == 'darwin' else '/')], check=True)
+        if sys.platform != 'win32':     # Windows has no df; the free space is checked below
+            subprocess.run(['df', '-h', ('/System/Volumes/Data' if __import__('sys').platform == 'darwin' else '/')], check=True)
         if shutil.disk_usage(ROOT).free < 8 * 1024**3:
             raise RuntimeError('STOP: fewer than 8 GiB free')
         active = subprocess.run(__import__('test_support').other_hosts_command(), capture_output=True, text=True)

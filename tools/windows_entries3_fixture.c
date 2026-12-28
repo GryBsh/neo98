@@ -322,7 +322,8 @@ static void updown(void)
         SendMessageA(control, UDM_GETRANGE32, (WPARAM)&low, (LPARAM)&high);
         addf(",range32=%d,%d", low, high);
         addf(",setpos32=%x", (unsigned)SendMessageA(control, 0x471, 0, 70000));
-        addf(",getpos32=%x/%d", (unsigned)SendMessageA(control, 0x472, 0, (LPARAM)&error), error);
+        addf(",getpos32=%x", (unsigned)SendMessageA(control, 0x472, 0, (LPARAM)&error));
+        addf("/%d", error);
         {
             char text[32];
             GetWindowTextA(edit, text, sizeof text);
@@ -528,8 +529,11 @@ static void drop(void)
             r = PostMessageA(target, WM_DROPFILES, (WPARAM)h, 0);
         pump(1500);
         SetLastError(0);
-        addf("drop32.%s=%d,size=%u,flags=%x/%u", cases[i].name, (int)r, (unsigned)GlobalSize(h), (unsigned)GlobalFlags(h),
-             (unsigned)GetLastError());
+        /* The error is that of GlobalFlags, the last call: C does not say
+         * in which order the arguments of one call are worked out. */
+        addf("drop32.%s=%d,size=%u", cases[i].name, (int)r, (unsigned)GlobalSize(h));
+        addf(",flags=%x", (unsigned)GlobalFlags(h));
+        addf("/%u", (unsigned)GetLastError());
         flush();
     }
     SendMessageA(target, WM_CLOSE, 0, 0);

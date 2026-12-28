@@ -37,6 +37,13 @@ while True: time.sleep(1)
         group = int(text.split()[1])
         until = time.monotonic() + 2
         while time.monotonic() < until:
+            if os.name == 'nt':
+                # No group to ask: the leader and its child have to be gone.
+                import windows_host
+                if not windows_host.alive(group) and not windows_host.alive(int(text.split()[3])):
+                    return
+                time.sleep(0.01)
+                continue
             try:
                 os.killpg(group, 0)
             except (ProcessLookupError, PermissionError):

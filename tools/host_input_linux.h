@@ -3,9 +3,14 @@
 #pragma once
 #include "linux_session.h"
 #include "../src/usb_keys.h"
-#include "host_menu_linux.h"
 #include "guest_screen_scale.h"
+#ifdef _WIN32
+// The Windows host runs this script too, with its own menu and window.
+#include "host_windows/input_script.h"
+#else
+#include "host_menu_linux.h"
 #include "host_savestate.h"
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstdarg>

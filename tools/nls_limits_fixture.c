@@ -390,8 +390,8 @@ void mainCRTStartup(void)
         if (!get) {
             put("cpinfoex none\r\n");
         } else {
+            BOOL ok;
             for (i = 0; i < (int)(sizeof pages / sizeof pages[0]); i++) {
-                BOOL ok;
                 FillMemory(&info_ex, sizeof info_ex, 0xcc);
                 SetLastError(0);
                 ok = get(pages[i], 0, &info_ex);
@@ -404,17 +404,23 @@ void mainCRTStartup(void)
                     wsprintfA(line, "cpinfoex %lu|0|%lu\r\n", pages[i], GetLastError());
                 put(line);
             }
+            /* The answer first, then the error it left: C does not say in
+             * which order the arguments of one call are worked out. */
             SetLastError(0);
-            wsprintfA(line, "cpinfoex 1252 flags 1|%d|%lu\r\n", get(1252, 1, &info_ex) ? 1 : 0, GetLastError());
+            ok = get(1252, 1, &info_ex);
+            wsprintfA(line, "cpinfoex 1252 flags 1|%d|%lu\r\n", ok ? 1 : 0, GetLastError());
             put(line);
             SetLastError(0);
-            wsprintfA(line, "cpinfoex 65001 flags 1|%d|%lu\r\n", get(65001, 1, &info_ex) ? 1 : 0, GetLastError());
+            ok = get(65001, 1, &info_ex);
+            wsprintfA(line, "cpinfoex 65001 flags 1|%d|%lu\r\n", ok ? 1 : 0, GetLastError());
             put(line);
             SetLastError(1234);
-            wsprintfA(line, "cpinfoex 65000 after error 1234|%d|%lu\r\n", get(65000, 0, &info_ex) ? 1 : 0, GetLastError());
+            ok = get(65000, 0, &info_ex);
+            wsprintfA(line, "cpinfoex 65000 after error 1234|%d|%lu\r\n", ok ? 1 : 0, GetLastError());
             put(line);
             SetLastError(1234);
-            wsprintfA(line, "cpinfoex 2 after error 1234|%d|%lu\r\n", get(2, 0, &info_ex) ? 1 : 0, GetLastError());
+            ok = get(2, 0, &info_ex);
+            wsprintfA(line, "cpinfoex 2 after error 1234|%d|%lu\r\n", ok ? 1 : 0, GetLastError());
             put(line);
         }
     }
