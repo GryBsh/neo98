@@ -169,6 +169,8 @@ that chose the hosted Linux path now choose it on Windows too.
   translation buffer piece by piece here and got the size of the last piece
   wrong, so the host ended with an access violation once a guest had filled
   the 64 MiB.
+- **x86 code on the processor itself** is a second engine, chosen with
+  `NEO98_CPU=native` and off without it: [Direct execution](#direct-execution).
 - **Threads of the guest** are fibers with an assembly switch of their own,
   `src/fiber_x86_64_windows.S`. It follows the Windows x64 calling
   convention and switches the stack bounds in the TIB, so that C++
@@ -214,6 +216,69 @@ that chose the hosted Linux path now choose it on Windows too.
   `llvm-windres`. `tools/windows_host.py` gives the Python tools what
   Python lacks on Windows: `flock`, a UNIX domain socket for QEMU's
   monitor, and sparse files.
+
+## Direct execution
+
+`NEO98_CPU=native` runs the 32-bit code of the guest on the processor of the
+PC itself instead of in Unicorn (`tools/host_windows/direct_cpu.cpp`, behind
+`X86::Cpu` like the direct engine of the Linux host). It is off without the
+variable, and an experiment: the tests with Windows 98 have not run on it.
+
+- **How.** 64-bit Windows keeps a 32-bit code segment for its own 32-bit
+  programs (selector 23h). The host enters guest code there with `IRETQ`,
+  and a gate of the runtime is a far call back into 64-bit code. Whatever
+  else ends a run arrives at a vectored exception handler: page faults,
+  `INT n`, privileged instructions, the single step.
+- **Addresses.** The guest's 4 GiB lie at the same addresses in the host.
+  The host reserves everything free between 64 KiB and 4 GiB as soon as it
+  starts, before a driver of the PC can put a DLL there. Each process of
+  the guest has its memory in a section of its own, shown at the guest's
+  addresses while that process has the processor; a change of process
+  changes the views.
+- **FS.** The guest's thread block is reached through FS with the base set
+  by `WRFSBASE`. Windows puts its own base back when it switches threads;
+  the next access of the guest then faults, and the handler restores it.
+- **Time slices and stops** come from a second thread that suspends the
+  guest's every 2 ms.
+- **16-bit code** cannot run this way: 64-bit Windows gives a program no
+  way to make segments. It stays in Unicorn, which shares the memory
+  (`src/x86_cpu_dual.cpp`, the pair the Mac uses with FEXCore), so the
+  Windows build keeps `libunicorn.dll`.
+
+What it brings on the PC of the port (Windows 11), each number the
+time until the taskbar exists or the guest's own clock:
+
+| | Unicorn | Direct |
+| --- | --- | --- |
+| First logon (135 programs) | 31.5 to 33.5 s | 24.3 to 25.1 s |
+| A later start of the desktop | 0.4 s | 0.2 s |
+| Sieve of Eratosthenes, 40 rounds over 1 MiB | 992 ms | 64 ms |
+| Mandelbrot set in x87 arithmetic | 5743 ms | 160 ms |
+| A chain of 240 million multiplications | 592 ms | 368 ms |
+| 320,000 calls into the runtime | 144 ms | 144 ms |
+
+A program that computes gains most, floating point above all. The first
+logon gains a quarter: of what is left, half is 16-bit code of setup in
+Unicorn and the rest the host's work with files.
+
+Limits:
+
+- A fault of the guest needs about 4 KiB of free stack below its stack
+  pointer, because Windows writes the exception there. A program that
+  faults with less ends the host.
+- Windows cannot hide the processor from the guest: `CPUID` and `RDTSC`
+  answer for the PC, not for a processor of the time.
+- Windows keeps pages of its own at 7FFE0000 in every process. The guest
+  sees those instead of its own; `OLE32.DLL` of Windows 98 ends on the
+  first of them.
+- Guest code that reads or writes the memory of a device directly, a frame
+  buffer for one, stops with an error: no instruction is emulated yet.
+- No saved states, no 3DNow!.
+
+`NEO98_NATIVE_STATS=1` prints for each process how often the guest was
+entered, how many gates and faults it took and how often FS was restored.
+`python tools/test_cpu_windows_direct.py` tests the engine by itself,
+without Windows 98.
 
 ## Diagnostics
 
@@ -350,6 +415,8 @@ of MSYS2 write a path, it is the file of the PC when there is one.
   that asks for the CD image and the key and starts setup with it.
 - **Speed.** Everything runs in Unicorn. The first start of the desktop
   takes about half a minute on a current PC.
+  [Direct execution](#direct-execution) is the way out for 32-bit code
+  and is not the default yet.
 - **Some of the tests.** Of the 452 tests that need Windows 98, 368 pass
   here and 39 need tools that are not in this tree. A pass over all of
   them with three at a time gave 366 and one with four at a time 359:

@@ -4,6 +4,7 @@
 #include "win98_tls.h"
 #include "x86_app.h"
 #include "linux_shared_memory.h"
+#include "windows_shared_memory.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -51,6 +52,15 @@ unsigned char *CriticalChunk(unsigned index, bool create)
         if (ProcessCpuBackend() == CpuBackend::Native)
         {
             block = LinuxSharedMemory::Allocate(Application::CriticalChunkBytes);
+            if (!block) return nullptr;
+        }
+        else
+#elif defined(_WIN32) && defined(__x86_64__)
+        // A section, which the direct engine shows the guest in place
+        // (windows_shared_memory.h); its views start at multiples of 64 KiB.
+        if (ProcessCpuBackend() == CpuBackend::Native)
+        {
+            block = WindowsSharedMemory::Allocate(Application::CriticalChunkBytes);
             if (!block) return nullptr;
         }
         else

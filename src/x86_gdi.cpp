@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "linux_shared_memory.h"
+#include "windows_shared_memory.h"
 #include "session_dib_memory.h"
 // New x86 ABI adapter for native GDI objects and implemented drawing paths.
 #include "x86_app.h"
@@ -878,6 +879,8 @@ void EraseSessionDib(SessionDib *b)
 {
 #if defined(__linux__) && defined(__x86_64__)
     if (!LinuxSharedMemory::Free(b->storage))
+#elif defined(_WIN32) && defined(__x86_64__)
+    if (!WindowsSharedMemory::Free(b->storage))
 #endif
     free(b->storage);
     if (b->dead) --session_dib_dead;
@@ -996,6 +999,13 @@ bool Application::AllocateSessionDib(unsigned bytes, Gdi::DibLease &lease)
         host = static_cast<unsigned char *>(storage);
     }
     else
+#elif defined(_WIN32) && defined(__x86_64__)
+    if (ProcessCpuBackend() == CpuBackend::Native)
+    {
+        storage = WindowsSharedMemory::Allocate(size);
+        host = static_cast<unsigned char *>(storage);
+    }
+    else
 #endif
     {
         host = SessionDibMemory::Allocate(size, storage);
@@ -1029,6 +1039,8 @@ bool Application::AllocateSessionDib(unsigned bytes, Gdi::DibLease &lease)
     }
 #if defined(__linux__) && defined(__x86_64__)
     if (!LinuxSharedMemory::Free(storage))
+#elif defined(_WIN32) && defined(__x86_64__)
+    if (!WindowsSharedMemory::Free(storage))
 #endif
     free(storage);
     return false;

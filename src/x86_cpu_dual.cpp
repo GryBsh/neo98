@@ -204,6 +204,17 @@ class DualCpu final : public Cpu
     bool Regions(RegionVisitor each, void *context) override { return engines[0]->Regions(each, context); }
     unsigned ImageDataPageSize() const override { return engines[0]->ImageDataPageSize(); }
     bool Runs16Bit() const override { return true; }
+    bool NativeSegments() const override { return false; }
+    // What only a native main engine has (the direct engine of the Windows
+    // host, tools/host_windows/direct_cpu.cpp): the gates as code, the time
+    // slice of its timer, the selectors the guest reads and the cost of its
+    // turns. FEXCore answers each of them as an engine without it does.
+    unsigned GuestSelector(unsigned value) const override { return engines[0]->GuestSelector(value); }
+    unsigned SetGateCodeExecution(bool enabled) override { return Main().SetGateCodeExecution(enabled); }
+    unsigned SetReturnGateExecution(bool enabled) override { return Main().SetReturnGateExecution(enabled); }
+    unsigned SetTimeSliceHook(BudgetHook hook, void *context) override { return Main().SetTimeSliceHook(hook, context); }
+    bool SwitchCosts(SwitchCost &cost) const override { return engines[0]->SwitchCosts(cost); }
+    bool LateTick() override { return Main().LateTick(); }
 
     // ---------------------------------------------------------- the second
     // The pages the main engine has, in runs of the same rights whose host
@@ -234,16 +245,27 @@ class DualCpu final : public Cpu
             }
             else
                 // A run whose bytes do not lie in one piece of the main
-                // engine (a private page beside shared ones) goes page by
-                // page; a page without host bytes stays unmapped there and
-                // faults if 16-bit code reaches it.
-                for (unsigned p = page; p < end; ++p)
-                    if (void *one = Main().HostPointer(p << PageBits, 1u << PageBits))
+                // engine (a private page beside shared ones) goes in the
+                // pieces they do lie in, found page by page: every mapping
+                // rebuilds Unicorn's whole region list, and a process of
+                // the direct engine of Windows has thousands of pages in
+                // such runs. A page without host bytes stays unmapped there
+                // and faults if 16-bit code reaches it.
+                for (unsigned p = page; p < end;)
+                {
+                    unsigned char *const first = static_cast<unsigned char *>(Main().HostPointer(p << PageBits, 1u << PageBits));
+                    unsigned q = p + 1;
+                    if (first)
                     {
-                        const unsigned error = second->MapHost(p << PageBits, 1u << PageBits, rights, one);
+                        while (q < end && Main().HostPointer(q << PageBits, 1u << PageBits) ==
+                                              first + ((unsigned long long)(q - p) << PageBits))
+                            ++q;
+                        const unsigned error = second->MapHost(p << PageBits, (q - p) << PageBits, rights, first);
                         if (error) return error;
-                        pages[p] |= PageMirrored;
+                        for (unsigned r = p; r < q; ++r) pages[r] |= PageMirrored;
                     }
+                    p = q;
+                }
             page = end;
         }
         return CpuError::Ok;

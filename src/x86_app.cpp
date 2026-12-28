@@ -4,6 +4,7 @@
 #include "win98_nonclient.h"
 #include "win16_machine.h"
 #include "linux_shared_memory.h"
+#include "windows_shared_memory.h"
 #include "pc_vga.h"
 #include "arm64_cpu.h"
 #include "arm64_machine.h"
@@ -2360,6 +2361,9 @@ Application::~Application()
 #if defined(__linux__) && defined(__x86_64__)
     if (system_vm_shared) LinuxSharedMemory::Free(system_vm_storage);
     else free(system_vm_storage);
+#elif defined(_WIN32) && defined(__x86_64__)
+    if (system_vm_shared) WindowsSharedMemory::Free(system_vm_storage);
+    else free(system_vm_storage);
 #elif defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
     free(system_vm_storage);
 #else
@@ -3418,7 +3422,7 @@ void Application::Slice(Cpu &cpu, unsigned address, void *context)
     // instruction boundary using Run's quota instead; they remain preemptible.
     // The native engine has no such quota (Step) and comes here from its
     // interval timer, which stops at an instruction boundary already.
-    if (a.Win16Code() && cpu.Backend() != CpuBackend::Native) { a.ArmSlice(); return; }
+    if (a.Win16Code() && !cpu.NativeSegments()) { a.ArmSlice(); return; }
     // The guest code of a critical section runs as one piece: a thread switch
     // between its test and its change would let a second thread take the same
     // section. It never waits, so the next block after it stops instead.
@@ -4735,7 +4739,7 @@ bool Application::Step()
     // The quota ends a busy 16-bit task's slice. The native engine counts
     // instructions only by trapping on each one, so it ends the slice with its
     // interval timer instead (AddSliceHook).
-    const unsigned instructions = Win16InstructionSlice() && cpu->Backend() != CpuBackend::Native ? 50000 : 0;
+    const unsigned instructions = Win16InstructionSlice() && !cpu->NativeSegments() ? 50000 : 0;
     if (!eip && !segmented)
     {
         char message[128];

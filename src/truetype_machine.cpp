@@ -763,7 +763,11 @@ bool Start()
     // It runs inside a GDI call, that is inside the Run of a guest processor
     // on this thread; FexCpu nests the run of one processor in the syscall
     // handler of another (tools/host_fex_cpu.cpp, Run).
-    if (X86::CreateCpu(X86::ProcessCpuBackend(), machine.cpu, "truetype-machine") != X86::CpuError::Ok)
+    // The thread block of the machine lies in the first 64 KiB, where a
+    // flat native engine has no pages (X86::SegmentedCpuBackend).
+    X86::CpuBackend backend = X86::ProcessCpuBackend();
+    if (backend == X86::CpuBackend::Native) backend = X86::SegmentedCpuBackend();
+    if (X86::CreateCpu(backend, machine.cpu, "truetype-machine") != X86::CpuError::Ok)
     {
         snprintf(machine.failure, sizeof machine.failure, "TrueType machine: no x86 engine");
         machine.cpu = nullptr;

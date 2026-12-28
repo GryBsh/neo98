@@ -588,6 +588,14 @@ def fex_objects(flags, cache):
     if native_x64():
         from native_build import compile_objects
         return compile_objects(ROOT, [ROOT / 'tools/host_native_cpu.cpp', ROOT / 'tools/direct_bridge.S'], flags, neo98.tool_environment(), cache)
+    if windows_x64():
+        # Flat 32-bit code on the processor itself, chosen at run time with
+        # NEO98_CPU=native (tools/host_windows/direct_cpu.cpp). Compiled like
+        # the POSIX layer, against the real headers of Windows.
+        from native_build import compile_objects
+        return compile_objects(ROOT, [ROOT / 'tools/host_windows/direct_cpu.cpp', ROOT / 'tools/host_windows/direct_bridge.S'],
+                               ['-O2', '-g', *HOST_LAYER_FLAGS, '--no-default-config', '-mfsgsbase', '-mfxsr'],
+                               neo98.tool_environment(), cache)
     if sys.platform != 'darwin' or os.environ.get('NEO98_WITH_FEX') == '0':
         return []
     import build_fex_host

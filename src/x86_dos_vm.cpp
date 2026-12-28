@@ -870,8 +870,7 @@ bool Application::AttachProcessor()
     if (!neo98_jit_free_slots()) { Fail("No free translation cache slot for another x86 engine"); return false; }
 #endif
     Cpu *space = cpu, *processor = nullptr;
-    const auto backend = ProcessCpuBackend() == CpuBackend::Native ? CpuBackend::Native : CpuBackend::Unicorn;
-    if (!Check(CreateCpu(backend, processor, "dos-process-x86-module"))) return false;
+    if (!Check(CreateCpu(SegmentedCpuBackend(), processor, "dos-process-x86-module"))) return false;
     // The CPUID answer comes from a page of its own before the pages of the
     // process arrive, as in Application::Start.
     cpu = processor;

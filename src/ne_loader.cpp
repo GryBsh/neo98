@@ -1576,8 +1576,7 @@ bool Application::Win16Machinery()
 {
     if (!ConfigureMemory())
         return false;
-    const auto backend = ProcessCpuBackend() == CpuBackend::Native ? CpuBackend::Native : CpuBackend::Unicorn;
-    if (!Check(CreateCpu(backend, cpu, "win16-process")))
+    if (!Check(CreateCpu(SegmentedCpuBackend(), cpu, "win16-process")))
         return false;
     if (!InitializeCpuDescription() || !InitializeFpu())
         return false;

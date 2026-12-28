@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include "win98_memory_status.h"
 #include "linux_shared_memory.h"
+#include "windows_shared_memory.h"
 #include "host_shared_memory.h"
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
@@ -60,6 +61,22 @@ bool Application::EnsureSystemVmMemory()
     if (ProcessCpuBackend() == CpuBackend::Native)
     {
         system_vm_storage = static_cast<unsigned char *>(LinuxSharedMemory::Allocate(0x110000));
+        if (!system_vm_storage) return false;
+        system_vm_shared = true;
+    }
+    else
+    {
+        void *storage = nullptr;
+        if (posix_memalign(&storage, 0x10000, 0x110000)) return false;
+        system_vm_storage = static_cast<unsigned char *>(storage);
+    }
+    system_vm_memory = system_vm_storage;
+#elif defined(_WIN32) && defined(__x86_64__)
+    // The direct engine maps a view of a section into the guest
+    // (windows_shared_memory.h); other host memory it copies as well.
+    if (ProcessCpuBackend() == CpuBackend::Native)
+    {
+        system_vm_storage = static_cast<unsigned char *>(WindowsSharedMemory::Allocate(0x110000));
         if (!system_vm_storage) return false;
         system_vm_shared = true;
     }

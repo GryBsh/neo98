@@ -92,7 +92,8 @@ enum class CpuBackend
     // call frame towards the providers.
     Arm64,
     // Linux x86_64: direct compatibility-mode execution in the host process,
-    // or ptrace execution for comparison and sanitizer builds.
+    // or ptrace execution for comparison and sanitizer builds. Windows x64:
+    // direct execution of flat 32-bit code (tools/host_windows/direct_cpu.cpp).
     Native,
 };
 class Cpu;
@@ -145,6 +146,12 @@ class Cpu
     // decodes every code segment as a flat 32-bit one; the pair of
     // src/x86_cpu_dual.cpp runs such code on its second engine.
     virtual bool Runs16Bit() const { return Backend() != CpuBackend::Fex; }
+    // Whether 16-bit code runs on the processor itself, where the timer of
+    // the time slice ends a turn at an instruction boundary (the native
+    // engine of Linux). Unicorn runs it everywhere else, also as the second
+    // engine of a pair, and a turn of 16-bit code ends there with the
+    // instruction quota of Run.
+    virtual bool NativeSegments() const { return Backend() == CpuBackend::Native; }
     // The guest selector of a value the guest read out of a segment register
     // itself. An engine that runs the guest on the processor gives the
     // descriptors of the guest GDT other selectors of its own, and the
@@ -337,13 +344,21 @@ unsigned CreateCpu(CpuBackend, Cpu *&cpu, const char *purpose = nullptr);
 // A host provider adds an engine this way; CreateCpu answers CpuError::Arch
 // for one that no provider registered.
 using CpuFactory = unsigned (*)(Cpu *&cpu);
-void RegisterCpuBackend(CpuBackend, CpuFactory);
+// flat_only: the engine runs flat 32-bit code above the first 64 KiB and
+// nothing else (the native engine of Windows).
+void RegisterCpuBackend(CpuBackend, CpuFactory, bool flat_only = false);
 // The engine of a new 32-bit Win32 process: FEXCore wherever a provider for it
 // is linked (the macOS host), Unicorn otherwise. NEO98_CPU=unicorn chooses
 // Unicorn anyway, NEO98_CPU=fex insists on FEXCore. Win16 always uses
 // Unicorn; the DOS process starts with None and gets Unicorn with its first
 // x86 module.
 CpuBackend ProcessCpuBackend();
+// The engine of everything that is no 32-bit Win32 process: a Win16 process,
+// the x86 module of the DOS process and the TrueType machine. They run
+// 16-bit code or keep pages in the first 64 KiB, so it is the native engine
+// only where that runs every kind of code (Linux x64), and Unicorn where the
+// native engine is a flat one.
+CpuBackend SegmentedCpuBackend();
 // The processor of a process whose main engine cannot run 16-bit code: the
 // main engine keeps the memory and runs the 32-bit code, a second engine
 // (Unicorn), made on the first 16-bit instruction, runs the code of the

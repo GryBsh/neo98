@@ -27,6 +27,13 @@
 #include "linux_shared_memory.h"
 #define NEO98_SHARED_MEMORY_FILE 1
 #endif
+#if defined(_WIN32) && defined(__x86_64__)
+// The direct processor of the Windows host shows a guest views of a section
+// and copies any other bytes (windows_shared_memory.h), so the block is a
+// section there, whichever engine the process has.
+#include "windows_shared_memory.h"
+#define NEO98_SHARED_MEMORY_SECTION 1
+#endif
 
 namespace HostSharedMemory
 {
@@ -44,6 +51,8 @@ inline void *Allocate(uint64_t bytes)
         return nullptr;
 #ifdef NEO98_SHARED_MEMORY_FILE
     return LinuxSharedMemory::Allocate(bytes); // a new file reads as zeros
+#elif defined(NEO98_SHARED_MEMORY_SECTION)
+    return WindowsSharedMemory::Allocate(bytes); // a new section reads as zeros
 #else
     void *block = nullptr;
     if (posix_memalign(&block, PageBytes(), size_t(bytes)))
@@ -60,6 +69,9 @@ inline void Free(void *block)
     // A block a loaded state made comes from the allocator (it is the
     // heap's there unless it is a whole number of pages).
     if (LinuxSharedMemory::Free(block))
+        return;
+#elif defined(NEO98_SHARED_MEMORY_SECTION)
+    if (WindowsSharedMemory::Free(block))
         return;
 #endif
     free(block);

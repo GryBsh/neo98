@@ -14,6 +14,7 @@
 #include "x86_app.h"
 #include "x86_state_parts.h"
 #include "linux_shared_memory.h"
+#include "windows_shared_memory.h"
 #if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
 #include <string.h>
 #include <sys/mman.h>
@@ -42,6 +43,9 @@ unsigned char *WindowStorage(unsigned address, unsigned size)
         if (!reserved) return nullptr;
 #if defined(__linux__) && defined(__x86_64__)
         if (ProcessCpuBackend() == CpuBackend::Native && !LinuxSharedMemory::Allocate(1ull << 32, reserved, PROT_NONE)) return nullptr;
+#elif defined(_WIN32) && defined(__x86_64__)
+        // A section in place of the reservation; its pages come with mprotect.
+        if (ProcessCpuBackend() == CpuBackend::Native && !WindowsSharedMemory::Allocate(1ull << 32, reserved, false)) return nullptr;
 #endif
         session_window = static_cast<unsigned char *>(reserved);
     }

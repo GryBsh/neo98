@@ -164,11 +164,15 @@ namespace
 CpuFactory fex_factory = nullptr;
 CpuFactory arm64_factory = nullptr;
 CpuFactory native_factory = nullptr;
+bool native_flat_only = false;
 }
-void RegisterCpuBackend(CpuBackend backend, CpuFactory factory)
+void RegisterCpuBackend(CpuBackend backend, CpuFactory factory, bool flat_only)
 {
     if (backend == CpuBackend::Native)
+    {
         native_factory = factory;
+        native_flat_only = flat_only;
+    }
     if (backend == CpuBackend::Fex)
         fex_factory = factory;
     // The processor of ARM64 processes registers itself where it is linked
@@ -186,6 +190,10 @@ CpuBackend ProcessCpuBackend()
     if (wanted && !strcmp(wanted, "native"))
         return CpuBackend::Native;
     return native_factory ? CpuBackend::Native : fex_factory ? CpuBackend::Fex : CpuBackend::Unicorn;
+}
+CpuBackend SegmentedCpuBackend()
+{
+    return ProcessCpuBackend() == CpuBackend::Native && !native_flat_only ? CpuBackend::Native : CpuBackend::Unicorn;
 }
 unsigned CreateCpu(CpuBackend backend, Cpu *&cpu, const char *purpose)
 {
