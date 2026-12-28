@@ -372,6 +372,16 @@ thread then needs over a second); `tools/test_run_foreground_host.py` runs a
 second session so, where the program that shows its window at once ended
 behind the desktop (`0,0,Progman`) before and comes in front now.
 
+The starter also goes on while its thread waits for the end of threads of
+its own process that still run (`Application::WaitsForOwnThreads`). The Run
+thread waits so after `EndDialog`, in `MsgWaitForMultipleObjects` for one
+thread of Explorer with `QS_SENDMESSAGE` and fifteen seconds, when that
+thread has not ended yet; the box is still on the screen then. Where the
+other thread was slower (the Windows host, which runs the guest in Unicorn),
+the hold ended in this wait, and the same test failed in about one run of
+five with `0,0,Progman`, in either session. A thread that waits itself is
+not waited for: it may wait for the new program.
+
 That the time is what decides, and no rule of the foreground, was measured
 in Windows 98 SE with `tools/foreground_handoff_fixture.c`: a window in front
 that hands the foreground to a window of another thread itself, as the Run

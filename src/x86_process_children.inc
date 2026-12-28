@@ -171,8 +171,29 @@ void Application::FreeChildHandles(){for(auto &h:kernel_handles)if(h.kind==6||h.
 // behind the desktop without an active window
 // (tools/test_run_foreground_host.py with Explorer's turns slowed down by
 // NEO98_TEST_TURN_PAUSE).
+//
+// The starter also goes on where its thread waits for the end of threads of
+// its own process that still run (WaitsForOwnThreads): the Run thread waits
+// so after EndDialog, in MsgWaitForMultipleObjects with QS_SENDMESSAGE and
+// fifteen seconds, when another thread of Explorer has not ended yet. On a
+// host where that thread was slower, the hold ended in this wait, before the
+// box was gone, and the program ended behind the desktop in one run of four.
+// A thread that waits itself is not waited for here: it may wait for the new
+// program.
 constexpr unsigned StarterHoldCalls = 50000;
 constexpr unsigned long long StarterHoldTime = 10000000ull;
+bool Application::WaitsForOwnThreads(unsigned index){
+    auto&t=threads[index];
+    if(t.block!=7||!t.multiwait.count)return false;
+    for(unsigned n=0;n<t.multiwait.count;++n){
+        const unsigned key=t.multiwait.objects[n],object=(key&65535)-1;
+        if(key>>16!=2||object>=ThreadCapacity)return false;
+        auto&other=threads[object];
+        if(!other.fiber||other.done)return false;
+        if(!Runnable(object)&&!(other.block==8&&SendsWithinProcess(object)))return false;
+    }
+    return true;
+}
 bool Application::HeldByStarter(){
     if(!starter_until)return false;
     Application*starter=parent_process;
@@ -181,7 +202,7 @@ bool Application::HeldByStarter(){
     for(unsigned i=0;i<ThreadCapacity;++i){
         auto&t=starter->threads[i];
         if(!t.fiber||t.id!=starter_thread)continue;
-        if(!t.done&&(starter->Runnable(i)||(t.block==8&&starter->SendsWithinProcess(i))))return true;
+        if(!t.done&&(starter->Runnable(i)||(t.block==8&&starter->SendsWithinProcess(i))||starter->WaitsForOwnThreads(i)))return true;
         break;
     }
     starter_until=0;return false;

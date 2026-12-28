@@ -1723,6 +1723,7 @@ private:
     unsigned long long starter_until = 0;
     unsigned starter_calls = 0;
     bool HeldByStarter();
+    bool WaitsForOwnThreads(unsigned index);
     bool SendsWithinProcess(unsigned index);
     // NEO98_TEST_HOLD_STARTER: the thread that started a program, the new
     // process and the end of the hold (CreateProcessA, Runnable).
