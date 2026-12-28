@@ -72,6 +72,11 @@ class DualCpu final : public Cpu
     {
         BudgetHook hook = nullptr;
         void *context = nullptr;
+    } slice;
+    struct
+    {
+        BudgetHook hook = nullptr;
+        void *context = nullptr;
         bool set = false, counted = false;
     } budget_hook;
     // The second engine without a block budget of its own (a Unicorn
@@ -204,7 +209,10 @@ class DualCpu final : public Cpu
     bool Regions(RegionVisitor each, void *context) override { return engines[0]->Regions(each, context); }
     unsigned ImageDataPageSize() const override { return engines[0]->ImageDataPageSize(); }
     bool Runs16Bit() const override { return true; }
-    bool NativeSegments() const override { return false; }
+    // A second engine a provider registered runs the 16-bit code on the
+    // processor, with a time slice of its own; Unicorn does neither.
+    static bool NativeSecond() { return SegmentedCpuBackend() == CpuBackend::Segmented; }
+    bool NativeSegments() const override { return NativeSecond(); }
     // What only a native main engine has (the direct engine of the Windows
     // host, tools/host_windows/direct_cpu.cpp): the gates as code, the time
     // slice of its timer, the selectors the guest reads and the cost of its
@@ -212,9 +220,19 @@ class DualCpu final : public Cpu
     unsigned GuestSelector(unsigned value) const override { return engines[0]->GuestSelector(value); }
     unsigned SetGateCodeExecution(bool enabled) override { return Main().SetGateCodeExecution(enabled); }
     unsigned SetReturnGateExecution(bool enabled) override { return Main().SetReturnGateExecution(enabled); }
-    unsigned SetTimeSliceHook(BudgetHook hook, void *context) override { return Main().SetTimeSliceHook(hook, context); }
+    unsigned SetTimeSliceHook(BudgetHook hook, void *context) override
+    {
+        slice = {hook, context};
+        if (engines[1] && NativeSecond())
+            engines[1]->SetTimeSliceHook(hook, context);
+        return Main().SetTimeSliceHook(hook, context);
+    }
     bool SwitchCosts(SwitchCost &cost) const override { return engines[0]->SwitchCosts(cost); }
-    bool LateTick() override { return Main().LateTick(); }
+    bool LateTick() override
+    {
+        const bool second = engines[1] && NativeSecond() && engines[1]->LateTick();
+        return Main().LateTick() || second;
+    }
 
     // ---------------------------------------------------------- the second
     // The pages the main engine has, in runs of the same rights whose host
@@ -307,7 +325,9 @@ class DualCpu final : public Cpu
         if (engines[1])
             return true;
         Cpu *made = nullptr;
-        if (CreateCpu(CpuBackend::Unicorn, made, "16-bit-code-in-win32-process") != CpuError::Ok || !made)
+        if (CreateCpu(NativeSecond() ? CpuBackend::Segmented : CpuBackend::Unicorn, made, "16-bit-code-in-win32-process") !=
+                CpuError::Ok ||
+            !made)
             return false;
         engines[1] = made;
         // From here on a host write may have to drop translations of the
@@ -317,7 +337,8 @@ class DualCpu final : public Cpu
             MirrorPages(0, Pages - 1) != CpuError::Ok || (gate.hook && made->SetGateHook(gate.begin, gate.end, gate.hook, gate.context)) ||
             (fault.hook && made->SetFaultHook(fault.hook, fault.context)) ||
             (interrupt.hook && made->SetInterruptHook(interrupt.hook, interrupt.context)) ||
-            ((ports.input || ports.output) && made->SetPortHooks(ports.input, ports.output, ports.context)))
+            ((ports.input || ports.output) && made->SetPortHooks(ports.input, ports.output, ports.context)) ||
+            (slice.hook && NativeSecond() && made->SetTimeSliceHook(slice.hook, slice.context)))
         {
             delete made;
             engines[1] = nullptr;
@@ -616,9 +637,31 @@ class DualCpu final : public Cpu
     // these on, the next fiber found the frame of the one that yielded as its
     // own, and a Run nested in it pointed back into that fiber's stack after
     // the thread had ended and its stack was freed. The second
-    // engine keeps nothing across a yield.
-    void *DetachFrame() override { return Main().DetachFrame(); }
-    void AttachFrame(void *frame) override { Main().AttachFrame(frame); }
+    // engine keeps nothing across a yield where it is Unicorn; one that runs
+    // on the processor has frames of its own, and the two travel together.
+    struct Frames
+    {
+        void *part[2];
+    };
+    void *DetachFrame() override
+    {
+        if (!NativeSecond())
+            return Main().DetachFrame();
+        return new Frames{{Main().DetachFrame(), engines[1] ? engines[1]->DetachFrame() : nullptr}};
+    }
+    void AttachFrame(void *frame) override
+    {
+        if (!NativeSecond())
+        {
+            Main().AttachFrame(frame);
+            return;
+        }
+        auto *frames = static_cast<Frames *>(frame);
+        Main().AttachFrame(frames ? frames->part[0] : nullptr);
+        if (engines[1])
+            engines[1]->AttachFrame(frames ? frames->part[1] : nullptr);
+        delete frames;
+    }
     void RequestStop() override
     {
         for (Cpu *engine : engines)

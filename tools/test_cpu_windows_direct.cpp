@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// The direct x86 engine of the Windows host behind X86::Cpu
-// (tools/host_windows/direct_cpu.cpp): entry and gates, page rights and
-// faults, FS, time slices and stops, processors that take turns, host pages
-// of both kinds, the write watch, interrupts, ports, the floating point
-// state and the pair with Unicorn for 16-bit code.
+// The x86 engines of the Windows host that run the guest on the processor,
+// behind X86::Cpu: the direct one (tools/host_windows/direct_cpu.cpp,
+// NEO98_CPU=native) and the one in the hypervisor (hv_cpu.cpp, NEO98_CPU=hv).
+// Entry and gates, page rights and faults, FS, time slices and stops,
+// processors that take turns, host pages of both kinds, the write watch,
+// interrupts, ports, the floating point state and the pair with Unicorn for
+// 16-bit code; for the hypervisor also 16-bit code in ring 3 on the
+// processor itself, gates that hold code, device memory and many processors.
 // Build and run: tools/test_cpu_windows_direct.py.
 #include "../src/windows_shared_memory.h"
 #include "../src/x86_cpu.h"
@@ -21,6 +24,8 @@ namespace
 constexpr unsigned Code = 0x00400000, Data = 0x00500000, Stack = 0x00600000, StackBytes = 0x10000, Teb = 0x00700000,
                    Gdt = 0x00710000, Gates = 0x70000000, GateBytes = 0x10000;
 unsigned checks = 0, failures = 0;
+// The engine in the hypervisor rather than the direct one.
+bool hypervisor = false;
 #define CHECK(condition) \
     do { \
         ++checks; \
@@ -162,7 +167,7 @@ void Basics(bool gate_code)
 {
     Seen seen;
     Cpu *cpu = Machine(seen, gate_code);
-    CHECK(cpu->Backend() == CpuBackend::Native && !cpu->Runs16Bit());
+    CHECK(cpu->Backend() == CpuBackend::Native && cpu->Runs16Bit() == hypervisor);
     // Memory, a call of a gate that stops, and the registers afterwards.
     unsigned value = 37;
     OK(cpu->Write(Data, &value, 4));
@@ -427,7 +432,8 @@ void Turns()
     for (int i = 0; i < 2; ++i) OK(cpu[i]->Read(Data, &value[i], 4));
     CHECK(value[0] == 300 && value[1] == 5200 && block[1024] == 400 && plain[0] == 207);
     SwitchCost cost = {};
-    CHECK(cpu[0]->SwitchCosts(cost) && cost.switches >= 399);
+    // The processors of the hypervisor do not share a place of the host.
+    CHECK(hypervisor ? !cpu[0]->SwitchCosts(cost) : cpu[0]->SwitchCosts(cost) && cost.switches >= 399);
     // What the host writes the guest reads, in both kinds.
     block[1024] = 1000;
     plain[0] = 2000;
@@ -511,7 +517,7 @@ void Segments()
     read.load_eax(Data + 0x80).raw({0x8c, 0xd9}).jmp(Gates); // mov ecx, ds
     OK(Go(*cpu, read));
     CHECK(Register(*cpu, Reg::Eax) == 0x600d && Register(*cpu, Reg::Ds) == 0x08 &&
-          cpu->GuestSelector(Register(*cpu, Reg::Ecx) & 0xffff) == 0x08 && cpu->GuestSelector(0x2b) == 0x10);
+          cpu->GuestSelector(Register(*cpu, Reg::Ecx) & 0xffff) == 0x08 && cpu->GuestSelector(0x2b) == (hypervisor ? 0x2bu : 0x10u));
     Asm stack_in_ds;
     stack_in_ds.raw({0x16, 0x1f}).jmp(Gates); // push ss; pop ds
     OK(Go(*cpu, stack_in_ds));
@@ -563,16 +569,195 @@ void Pair()
     CHECK(Register(*cpu, Reg::Eax) == 0x3333);
     delete cpu;
 }
+// What only the engine in the hypervisor does.
+void DeviceBytes(void *context, unsigned address, unsigned char *data, unsigned size, bool write)
+{
+    auto &seen = *static_cast<Seen *>(context);
+    if (write)
+    {
+        unsigned value = 0;
+        memcpy(&value, data, size < 4 ? size : 4);
+        seen.port = address;
+        seen.port_value = value;
+        return;
+    }
+    const unsigned value = 0x41;
+    memset(data, 0, size);
+    memcpy(data, &value, size < 4 ? size : 4);
+}
+void Hypervisor()
+{
+    // 16-bit code in ring 3: memory through its data segment, INT 21h, the
+    // ports, and a far jump to a gate.
+    {
+        Seen seen;
+        Cpu *cpu = Machine(seen, true);
+        constexpr unsigned Ldt = Gdt + 0x800;
+        auto segment = [](unsigned base, unsigned type) {
+            return 0xffffull | ((unsigned long long)(base & 0xffffff) << 16) | ((unsigned long long)type << 40) |
+                   ((unsigned long long)(base >> 24) << 56);
+        };
+        const unsigned long long ldt[] = {segment(Code, 0xfb), segment(Data, 0xf3), segment(Gates, 0xfb)};
+        OK(cpu->Write(Ldt, ldt, sizeof ldt));
+        DescriptorTable table;
+        table.base = Ldt;
+        table.limit = sizeof ldt - 1;
+        OK(cpu->SetWide(Reg::Ldtr, &table));
+        const unsigned start = 0x1111;
+        OK(cpu->Write(Data + 0x40, &start, 4));
+        // mov ax,[0x40]; add ax,0x2222; mov [0x44],ax; int 0x21; in al,0x60; out 0x70,al; push ax; jmp 0x17:0x0030
+        const unsigned char sixteen[] = {0xa1, 0x40, 0x00, 0x05, 0x22, 0x22, 0xa3, 0x44, 0x00, 0xcd, 0x21,
+                                         0xe4, 0x60, 0xe6, 0x70, 0x50, 0xea, 0x30, 0x00, 0x17, 0x00};
+        OK(cpu->Write(Code + 0x100, sixteen, sizeof sixteen));
+        OK(cpu->Set(Reg::Cs, 0x07));
+        OK(cpu->Set(Reg::Ds, 0x0f));
+        OK(cpu->Set(Reg::Ss, 0x0f));
+        OK(cpu->Set(Reg::Esp, 0x1000));
+        unsigned error = cpu->Run(0x100, 0, 0);
+        unsigned value = 0;
+        OK(cpu->Read(Data + 0x44, &value, 4));
+        CHECK(error == CpuError::Ok && value == 0x3333 && seen.interrupts.size() == 1 && seen.interrupts[0] == 0x21 &&
+              Register(*cpu, Reg::Eip) == 0x10b && Register(*cpu, Reg::Cs) == 0x07);
+        error = cpu->Run(0x10b, 0, 0);
+        unsigned short pushed = 0;
+        OK(cpu->Read(Data + 0xffe, &pushed, 2));
+        CHECK(error == CpuError::Ok && seen.port == 0x70 && seen.port_size == 1 && seen.port_value == 0x78 && pushed == 0x3378);
+        CHECK(seen.gates.size() == 1 && seen.gates[0] == Gates + 0x30 && Register(*cpu, Reg::Cs) == 0x17 &&
+              Register(*cpu, Reg::Eip) == 0x30 && (Register(*cpu, Reg::Esp) & 0xffff) == 0xffe);
+        delete cpu;
+    }
+    // The floating point state of two processors that share the virtual one.
+    {
+        Seen seen[2];
+        Cpu *cpu[2] = {Machine(seen[0], true), Machine(seen[1], true)};
+        Asm one, pi, twice;
+        one.raw({0xd9, 0xe8}).jmp(Gates);   // fld1
+        pi.raw({0xd9, 0xeb}).jmp(Gates);    // fldpi
+        twice.raw({0xd8, 0xc0}).jmp(Gates); // fadd st0,st0
+        OK(Go(*cpu[0], one));
+        OK(Go(*cpu[1], pi));
+        // The register at the top of the stack: the first push fills the
+        // last one.
+        unsigned char value[2][16] = {};
+        CHECK(((Register(*cpu[0], Reg::Fpsw) >> 11) & 7) == 7 && ((Register(*cpu[1], Reg::Fpsw) >> 11) & 7) == 7);
+        OK(cpu[0]->GetWide(Reg::Fp7, value[0]));
+        CHECK(value[0][7] == 0x80 && value[0][8] == 0xff && value[0][9] == 0x3f && (Register(*cpu[0], Reg::Fptag) >> 14) == 0);
+        OK(Go(*cpu[0], twice));
+        OK(cpu[0]->GetWide(Reg::Fp7, value[0]));
+        OK(cpu[1]->GetWide(Reg::Fp7, value[1]));
+        CHECK(value[0][7] == 0x80 && value[0][8] == 0x00 && value[0][9] == 0x40);
+        CHECK(value[1][7] == 0xc9 && value[1][8] == 0x00 && value[1][9] == 0x40);
+        for (Cpu *each : cpu) delete each;
+    }
+    // A gate range that every entry has to leave the guest at, with a gate
+    // that holds code: the hook sees it, and returns for it.
+    {
+        Seen seen;
+        Cpu *cpu = Machine(seen, false);
+        const unsigned char nop = 0x90;
+        OK(cpu->Write(Gates + 0x40, &nop, 1));
+        seen.gate_returns = true;
+        Asm call;
+        call.call(Gates + 0x40).raw({0x40}).call(Gates + 0x1040).raw({0x40});
+        OK(cpu->Set(Reg::Eax, 0));
+        OK(Go(*cpu, call, Code + 12));
+        CHECK(seen.gates.size() == 2 && seen.gates[0] == Gates + 0x40 && seen.gates[1] == Gates + 0x1040 &&
+              Register(*cpu, Reg::Eax) == 2);
+        delete cpu;
+    }
+    // Gates that are RET stubs, as the TrueType machine has them: the hook
+    // sees each before it runs, and the return is the stub's own.
+    {
+        Seen seen;
+        Cpu *cpu = Machine(seen, false);
+        const unsigned char stub[] = {0xc2, 0x04, 0x00};
+        OK(cpu->Write(Gates + 0x50, stub, sizeof stub));
+        OK(cpu->SetReturnGateExecution(true));
+        struct Keep { static void Gate(Cpu &cpu, unsigned address, void *context)
+        {
+            auto &seen = *static_cast<Seen *>(context);
+            seen.gates.push_back(address);
+            if (address == Gates) cpu.Stop();
+            else cpu.Set(Reg::Ecx, 0x77);
+        } };
+        OK(cpu->SetGateHook(Gates, Gates + GateBytes - 1, Keep::Gate, &seen));
+        Asm call;
+        call.raw({0x6a, 0x05}).call(Gates + 0x50).raw({0x41}).jmp(Gates); // push 5; call stub; inc ecx
+        OK(Go(*cpu, call));
+        CHECK(seen.gates.size() == 2 && seen.gates[0] == Gates + 0x50 && seen.gates[1] == Gates && Register(*cpu, Reg::Ecx) == 0x78 &&
+              Register(*cpu, Reg::Esp) == Stack + StackBytes - 0x100);
+        delete cpu;
+    }
+    // A jump to an address without memory: the fault names the address,
+    // not its page.
+    {
+        Seen seen;
+        Cpu *cpu = Machine(seen, true);
+        Asm away;
+        away.jmp(0x00900e00);
+        const unsigned error = Go(*cpu, away);
+        CHECK(error == CpuError::FetchUnmapped && seen.faults.size() == 1 && seen.faults[0] == 0x00900e00 &&
+              seen.fault_kinds[0] == CpuFault::FetchUnmapped && Register(*cpu, Reg::Eip) == 0x00900e00);
+        delete cpu;
+    }
+    // Memory of a device: Windows runs the instruction against the host.
+    {
+        Seen seen;
+        Cpu *cpu = Machine(seen, true);
+        OK(cpu->MapDevice(0xa0000000, 0x10000, DeviceBytes, &seen));
+        Asm device;
+        device.load_eax(0xa0000010).raw({0x40}).store_eax(0xa0000014).jmp(Gates);
+        OK(Go(*cpu, device));
+        CHECK(Register(*cpu, Reg::Eax) == 0x42 && seen.port == 0xa0000014 && seen.port_value == 0x42 && seen.gates.size() == 1);
+        delete cpu;
+    }
+    // CPUID in steps, without a stack, as the runtime asks its processor.
+    {
+        Seen seen;
+        Cpu *cpu = Machine(seen, true);
+        Asm query;
+        query.mov_eax(0).raw({0x0f, 0xa2});
+        OK(cpu->Write(Code, query.b.data(), unsigned(query.b.size())));
+        OK(cpu->Set(Reg::Esp, 0));
+        OK(cpu->Run(Code, Code + 7, 2));
+        CHECK(Register(*cpu, Reg::Eip) == Code + 7 && Register(*cpu, Reg::Eax) >= 1 && Register(*cpu, Reg::Ebx) != 0);
+        delete cpu;
+    }
+    // More processors than a first logon has, all alive at once.
+    {
+        static Seen seen[200];
+        std::vector<Cpu *> all;
+        for (unsigned i = 0; i < 200; ++i) all.push_back(Machine(seen[i], true));
+        unsigned wrong = 0;
+        for (unsigned round = 0; round < 2; ++round)
+            for (unsigned i = 0; i < 200; ++i)
+            {
+                Asm add;
+                add.load_eax(Data).raw({0x05}).d32(i + 1).store_eax(Data).jmp(Gates);
+                if (Go(*all[i], add)) ++wrong;
+            }
+        for (unsigned i = 0; i < 200; ++i)
+        {
+            unsigned value = 0;
+            OK(all[i]->Read(Data, &value, 4));
+            if (value != 2 * (i + 1)) ++wrong;
+            delete all[i];
+        }
+        CHECK(!wrong);
+    }
+}
 } // namespace
 
 int main()
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    const char *engine = getenv("NEO98_CPU");
+    hypervisor = engine && !strcmp(engine, "hv");
     Cpu *probe = nullptr;
     if (ProcessCpuBackend() != CpuBackend::Native || CreateCpu(CpuBackend::Native, probe) != CpuError::Ok)
     {
-        printf("CPU WINDOWS DIRECT: no direct engine (NEO98_CPU=native on a Windows x64 host)\n");
-        return 1;
+        printf("CPU WINDOWS DIRECT: no engine (NEO98_CPU=native or hv on a Windows x64 host)\n");
+        return hypervisor ? 77 : 1;
     }
     delete probe;
     Basics(false);
@@ -584,11 +769,12 @@ int main()
     Blocks();
     Segments();
     Pair();
+    if (hypervisor) Hypervisor();
     if (failures)
     {
-        printf("CPU WINDOWS DIRECT FAILED: %u of %u checks\n", failures, checks);
+        printf("CPU WINDOWS %s FAILED: %u of %u checks\n", hypervisor ? "HYPERVISOR" : "DIRECT", failures, checks);
         return 1;
     }
-    printf("CPU WINDOWS DIRECT PASS checks=%u\n", checks);
+    printf("CPU WINDOWS %s PASS checks=%u\n", hypervisor ? "HYPERVISOR" : "DIRECT", checks);
     return 0;
 }

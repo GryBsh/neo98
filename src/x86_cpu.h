@@ -95,6 +95,11 @@ enum class CpuBackend
     // or ptrace execution for comparison and sanitizer builds. Windows x64:
     // direct execution of flat 32-bit code (tools/host_windows/direct_cpu.cpp).
     Native,
+    // What a host provider registered for the code a flat native engine
+    // cannot run (SegmentedCpuBackend): on Windows x64 the engine in the
+    // hypervisor (tools/host_windows/hv_cpu.cpp) beside the direct one. Such
+    // an engine answers Native for its own Backend().
+    Segmented,
 };
 class Cpu;
 // Hooks. Each one runs on the thread that called Run, inside Run, while the
@@ -356,12 +361,13 @@ CpuBackend ProcessCpuBackend();
 // The engine of everything that is no 32-bit Win32 process: a Win16 process,
 // the x86 module of the DOS process and the TrueType machine. They run
 // 16-bit code or keep pages in the first 64 KiB, so it is the native engine
-// only where that runs every kind of code (Linux x64), and Unicorn where the
-// native engine is a flat one.
+// only where that runs every kind of code (Linux x64), and where the
+// native engine is a flat one what a provider registered as Segmented, or
+// Unicorn.
 CpuBackend SegmentedCpuBackend();
 // The processor of a process whose main engine cannot run 16-bit code: the
 // main engine keeps the memory and runs the 32-bit code, a second engine
-// (Unicorn), made on the first 16-bit instruction, runs the code of the
+// (SegmentedCpuBackend), made on the first 16-bit instruction, runs the code of the
 // hosted 16-bit modules over the same bytes. Takes ownership of main.
 // src/x86_cpu_dual.cpp.
 Cpu *CreateDualCpu(Cpu *main);

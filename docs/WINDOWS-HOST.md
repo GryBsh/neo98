@@ -171,6 +171,9 @@ that chose the hosted Linux path now choose it on Windows too.
   the 64 MiB.
 - **x86 code on the processor itself** is a second engine, chosen with
   `NEO98_CPU=native` and off without it: [Direct execution](#direct-execution).
+  A third one runs it in a virtual machine of Windows, chosen with
+  `NEO98_CPU=hv` or `NEO98_CPU=native+hv`:
+  [Execution in the hypervisor](#execution-in-the-hypervisor).
 - **Threads of the guest** are fibers with an assembly switch of their own,
   `src/fiber_x86_64_windows.S`. It follows the Windows x64 calling
   convention and switches the stack bounds in the TIB, so that C++
@@ -286,6 +289,69 @@ entered, how many gates and faults it took, how often FS was restored and
 how many faults arrived after a time slice had taken the thread away.
 `python tools/test_cpu_windows_direct.py` tests the engine by itself,
 without Windows 98.
+
+## Execution in the hypervisor
+
+`NEO98_CPU=hv` runs all code of the guest in a virtual machine of the
+Windows Hypervisor Platform (`tools/host_windows/hv_cpu.cpp`, behind
+`X86::Cpu` as well). `NEO98_CPU=native+hv` runs 32-bit code on the direct
+engine above and only what that one cannot run in the virtual machine:
+16-bit code, the x86 module of the DOS process and the TrueType machine.
+Neither creates a Unicorn engine. Both are off without the variable, and
+both need the Windows feature "Windows Hypervisor Platform" turned on;
+without it the host says so and does not start a guest.
+
+- **One virtual machine.** Windows lets one partition of a program map
+  memory, and the runtime needs an address space for every process of the
+  guest. So the host has one partition with one virtual processor, and
+  each processor of the runtime is a slot of 4 GiB in the partition's
+  guest physical addresses. The virtual processor runs with paging, each
+  slot has page tables that never change and put the whole linear address
+  space onto its 4 GiB, and what a page may be used for is the partition's
+  mapping alone.
+- **Segments** are the guest's own. Its descriptor tables lie in its
+  memory and the virtual processor loads from them, so 16-bit code,
+  FS and the privilege levels need nothing from Windows.
+- **Leaving the guest.** The virtual processor has no interrupt table.
+  A gate is the `HLT` at its entry, an exception is an exit, `INT n` is
+  the fault of the empty table, and memory the partition does not map
+  for the access is a memory exit. Gates that hold code the hook has to
+  see first (the `RET` stubs of the TrueType machine) lie on pages the
+  guest may not execute.
+- **Time slices and stops** are a second thread that cancels the run of
+  the virtual processor every 2 ms.
+- **Device memory** works here: Windows emulates the instruction
+  (`WinHvEmulation.dll`) against the device of the host.
+
+One exit by `HLT` or exception and the way back cost about 3.7
+microseconds on the PC of the port, eight times a gate of the direct
+engine, and a memory exit about 15. The first logon needs 1.76 million
+exits, of which 80,000 come from 16-bit code. First logon until the
+taskbar exists, each engine three times in one sitting:
+
+| | Time |
+| --- | --- |
+| Unicorn | 37 s (26 to 37) |
+| Direct, with Unicorn for 16-bit code | 23 s (22.9 to 23.7) |
+| Hypervisor | 16 s (13.9 to 16.3) |
+| Direct, with the hypervisor for 16-bit code | 10.5 s (9.4 to 10.6) |
+
+A program that calls the runtime very often is slower in the hypervisor
+than on the direct engine, by up to the factor of eight; the pair has the
+fast gates for 32-bit code and the processor for 16-bit code.
+
+What has run on it: the engine test (`python
+tools/test_cpu_windows_direct.py` runs it for both engines and skips this
+one where Windows has no hypervisor), the first logon, and the 67 tests
+with Windows 98 around 16-bit code, fonts and the MS-DOS window: 41 pass
+with `hv` and with `native+hv`, against 40 on Unicorn; the others need
+DOSBox or tools that are not here. The other tests with Windows 98 have
+not run on it. `NEO98_NATIVE_STATS=1` prints entries, gates, faults,
+cancelled runs and mapping calls for each processor.
+
+Limits: `CPUID` and `RDTSC` answer for the PC; no saved states; the
+partition takes guest physical addresses up to 128 TiB, and the host uses
+at most 4096 slots at a time.
 
 ## Diagnostics
 
@@ -423,7 +489,8 @@ of MSYS2 write a path, it is the file of the PC when there is one.
 - **Speed.** Everything runs in Unicorn. The first start of the desktop
   takes about half a minute on a current PC.
   [Direct execution](#direct-execution) is the way out for 32-bit code
-  and is not the default yet.
+  and [Execution in the hypervisor](#execution-in-the-hypervisor) for all
+  of it; neither is the default yet.
 - **Some of the tests.** Of the 452 tests that need Windows 98, 368 pass
   here and 39 need tools that are not in this tree. A pass over all of
   them with three at a time gave 366 and one with four at a time 359:

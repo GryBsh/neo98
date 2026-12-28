@@ -1795,7 +1795,9 @@ struct Register
     Register()
     {
         const char *wanted = getenv("NEO98_CPU");
-        if (!wanted || strcmp(wanted, "native")) return;
+        // native+hv: with the engine in the hypervisor for 16-bit code
+        // (hv_cpu.cpp) in the place of Unicorn.
+        if (!wanted || (strcmp(wanted, "native") && strcmp(wanted, "native+hv"))) return;
         arena.Reserve();
         RegisterCpuBackend(CpuBackend::Native, MakeDirect, true);
     }

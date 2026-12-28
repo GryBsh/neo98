@@ -88,11 +88,18 @@ def windows_x64():
     return sys.platform == 'win32' and platform.machine().lower() in ('amd64', 'x86_64')
 
 
+# The values of NEO98_CPU that run the guest on the processor of a Windows
+# x64 host.
+WINDOWS_PROCESSOR_ENGINES = ('native', 'hv', 'native+hv')
+
+
 def direct_cpu():
     """Whether guest code runs on the processor itself: always on Linux x64,
-    on Windows x64 with NEO98_CPU=native (tools/host_windows/direct_cpu.cpp).
-    The host then sees none of what the guest does between two gates."""
-    return native_x64() or (windows_x64() and os.environ.get('NEO98_CPU') == 'native')
+    on Windows x64 with NEO98_CPU=native (tools/host_windows/direct_cpu.cpp),
+    hv (hv_cpu.cpp, in the hypervisor) or native+hv (both, the second for
+    16-bit code). The host then sees none of what the guest does between two
+    gates."""
+    return native_x64() or (windows_x64() and os.environ.get('NEO98_CPU') in WINDOWS_PROCESSOR_ENGINES)
 
 
 def executable(name):
@@ -597,10 +604,13 @@ def fex_objects(flags, cache):
         return compile_objects(ROOT, [ROOT / 'tools/host_native_cpu.cpp', ROOT / 'tools/direct_bridge.S'], flags, neo98.tool_environment(), cache)
     if windows_x64():
         # Flat 32-bit code on the processor itself, chosen at run time with
-        # NEO98_CPU=native (tools/host_windows/direct_cpu.cpp). Compiled like
-        # the POSIX layer, against the real headers of Windows.
+        # NEO98_CPU=native (tools/host_windows/direct_cpu.cpp), and every
+        # kind of code in a virtual machine of Windows with NEO98_CPU=hv
+        # (tools/host_windows/hv_cpu.cpp). Compiled like the POSIX layer,
+        # against the real headers of Windows.
         from native_build import compile_objects
-        return compile_objects(ROOT, [ROOT / 'tools/host_windows/direct_cpu.cpp', ROOT / 'tools/host_windows/direct_bridge.S'],
+        return compile_objects(ROOT, [ROOT / 'tools/host_windows/direct_cpu.cpp', ROOT / 'tools/host_windows/direct_bridge.S',
+                                      ROOT / 'tools/host_windows/hv_cpu.cpp'],
                                ['-O2', '-g', *HOST_LAYER_FLAGS, '--no-default-config', '-mfsgsbase', '-mfxsr'],
                                neo98.tool_environment(), cache)
     if sys.platform != 'darwin' or os.environ.get('NEO98_WITH_FEX') == '0':
@@ -619,14 +629,14 @@ def test_engines():
     asks for it on Windows x64, Unicorn elsewhere. The names are values of
     NEO98_CPU (src/x86_cpu.cpp, ProcessCpuBackend)."""
     if direct_cpu():
-        return ('native',)
+        return (os.environ['NEO98_CPU'],) if windows_x64() else ('native',)
     if sys.platform == 'darwin':
         return ('fex', 'unicorn')
     return ('unicorn',)
 
 
 # Every engine name a test accepts on its command line (--cpu, --engine).
-ENGINE_NAMES = ('fex', 'unicorn', 'native')
+ENGINE_NAMES = ('fex', 'unicorn', 'native', 'hv', 'native+hv')
 
 
 def process_engine():

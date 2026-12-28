@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""The direct x86 engine of the Windows x64 host under X86::Cpu.
+"""The x86 engines of the Windows x64 host that run the guest on the processor.
 
     python tools/test_cpu_windows_direct.py
 
-Builds tools/test_cpu_windows_direct.cpp against the CPU layer, the engine
-(tools/host_windows/direct_cpu.cpp) and Unicorn, which runs the 16-bit half of
-the pair, and runs it with NEO98_CPU=native. Needs no Windows 98 files.
+Builds tools/test_cpu_windows_direct.cpp against the CPU layer, the engines
+(tools/host_windows/direct_cpu.cpp, hv_cpu.cpp) and Unicorn, which runs the
+16-bit half of the pair, and runs it with NEO98_CPU=native and then with
+NEO98_CPU=hv, which is skipped on a Windows without the feature "Windows
+Hypervisor Platform". Needs no Windows 98 files.
 """
 if __name__ == '__main__':
     import platform as _platform
@@ -40,13 +42,22 @@ def main():
                'src/x86_address_space.cpp', 'src/x86_cpu_dual.cpp']
     subprocess.run(['clang++', '-std=c++20', '-O1', '-g', '-Isrc', *sources, *engine, *layer,
                     *native_app.unicorn_link(library), '-o', str(binary)], cwd=ROOT, env=env, check=True)
-    run = dict(env, NEO98_CPU='native', PATH=str(library.parent) + os.pathsep + env.get('PATH', ''))
-    result = subprocess.run([str(binary)], cwd=ROOT, env=run, capture_output=True, text=True, timeout=300)
+    path = str(library.parent) + os.pathsep + env.get('PATH', '')
+    result = subprocess.run([str(binary)], cwd=ROOT, env=dict(env, NEO98_CPU='native', PATH=path),
+                            capture_output=True, text=True, timeout=300)
     lines = (result.stdout + result.stderr).splitlines()
     print('\n'.join(lines))
     if result.returncode or not any('CPU WINDOWS DIRECT PASS' in line for line in lines):
         sys.exit('CPU WINDOWS DIRECT FAILED')
-
+    # The engine in the hypervisor, where Windows has the feature turned on.
+    result = subprocess.run([str(binary)], cwd=ROOT, env=dict(env, NEO98_CPU='hv', PATH=path),
+                            capture_output=True, text=True, timeout=300)
+    lines = (result.stdout + result.stderr).splitlines()
+    print('\n'.join(lines))
+    if result.returncode == 77:
+        print('CPU WINDOWS HYPERVISOR SKIP: this Windows offers no hypervisor')
+    elif result.returncode or not any('CPU WINDOWS HYPERVISOR PASS' in line for line in lines):
+        sys.exit('CPU WINDOWS HYPERVISOR FAILED')
 
 if __name__ == '__main__':
     main()
