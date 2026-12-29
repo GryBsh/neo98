@@ -256,8 +256,8 @@ int main(int argc, char **argv)
         for (int i = 1; i < argc; ++i) tree |= !strcmp(argv[i], "--system-tree");
         if (!named.drive_c && !named.ram && !tree && !IsDirectory(HostVolume::DefaultDriveC()))
         {
-            WindowShell::Failure((std::string("There is no Windows 98 folder at ") + HostVolume::DefaultDriveC() +
-                                  ".\n\nInstall Windows 98 first (python neo98.py setup --iso ...), or name its folder with "
+            WindowShell::Failure(("Neo98 found no Windows 98 folder. It looked for:\n\n" + HostVolume::DriveCPlaces() +
+                                  "\n\nInstall Windows 98 first (python neo98.py setup --iso ...), or name its folder with "
                                   "--drive-c or NEO98_WIN98_ROOT. docs/WINDOWS-HOST.md has the steps.").c_str());
             return 1;
         }

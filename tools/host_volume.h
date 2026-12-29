@@ -2509,22 +2509,48 @@ inline std::string LeafLabel(const char *path)
 // The folder `build`. The hosts of Windows are also started from Explorer,
 // a shortcut or their own folder, so without build/win98-c in the current
 // folder it is the one the program lies in a folder of (build/native-app).
+inline std::string ProgramBuildFolder()
+{
+    char program[PATH_MAX];
+    const auto length = readlink("/proc/self/exe", program, sizeof program - 1);
+    std::string path(program, length > 0 ? size_t(length) : 0);
+    for (int i = 0; i < 2; ++i)
+    {
+        const auto slash = path.find_last_of("/\\");
+        path.erase(slash == std::string::npos ? 0 : slash);
+    }
+    return path;
+}
 inline const std::string &BuildFolder()
 {
     static const std::string folder = [] {
         struct stat info;
         if (!stat("build/win98-c", &info)) return std::string("build");
-        char program[PATH_MAX];
-        const auto length = readlink("/proc/self/exe", program, sizeof program - 1);
-        std::string path(program, length > 0 ? size_t(length) : 0);
-        for (int i = 0; i < 2; ++i)
-        {
-            const auto slash = path.find_last_of("/\\");
-            path.erase(slash == std::string::npos ? 0 : slash);
-        }
+        const std::string path = ProgramBuildFolder();
         return !path.empty() && !stat((path + "/win98-c").c_str(), &info) ? path : std::string("build");
     }();
     return folder;
+}
+// The places a missing Windows 98 folder was looked for, one to a line and
+// in full: `build/win98-c` says nothing to somebody who started the program
+// from Explorer.
+inline std::string DriveCPlaces()
+{
+    const auto full = [](std::string path) {
+        char here[PATH_MAX];
+        const bool rooted = path.size() > 1 && (path[1] == ':' || ((path[0] == '/' || path[0] == '\\') && (path[1] == '/' || path[1] == '\\')));
+        if (!rooted && realpath(".", here)) path = std::string(here) + "/" + path;
+        for (auto &c : path) if (c == '/') c = '\\';
+        return path;
+    };
+    const char *root = getenv("NEO98_WIN98_ROOT");
+    if (root && *root) return full(root);
+    // Beside the program first: the current folder of a start from Explorer
+    // is the program's own or one of Windows.
+    const std::string current = full("build/win98-c"), program = ProgramBuildFolder();
+    if (program.empty()) return current;
+    const std::string beside = full(program + "/win98-c");
+    return strcasecmp(beside.c_str(), current.c_str()) ? beside + "\n" + current : beside;
 }
 #endif
 inline const char *DefaultDriveC()
