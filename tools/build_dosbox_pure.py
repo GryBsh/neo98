@@ -54,7 +54,8 @@ LIBRARY_NAME = 'libdosbox-pure.a'
 # The same objects as a dynamic library that exports the libretro entry points
 # and the shared state alone. The host loads one copy of it per DOS session,
 # because the core keeps its machine in globals.
-DYLIB_NAME = 'libdosbox-pure.so' if sys.platform.startswith('linux') else 'libdosbox-pure.dylib'
+WINDOWS = sys.platform == 'win32'
+DYLIB_NAME = 'libdosbox-pure.so' if sys.platform.startswith('linux') else 'dosbox-pure.dll' if WINDOWS else 'libdosbox-pure.dylib'
 EXPORTS = ['_retro_set_environment', '_retro_set_video_refresh', '_retro_set_audio_sample',
            '_retro_set_audio_sample_batch', '_retro_set_input_poll', '_retro_set_input_state', '_retro_init',
            '_retro_deinit', '_retro_load_game', '_retro_unload_game', '_retro_run', '_retro_get_system_av_info',
@@ -86,6 +87,20 @@ if sys.platform.startswith('linux'):
     import neo98
     CXX = shutil.which('clang++', path=neo98.tool_environment()['PATH'])
     FLAGS += ['-fPIC']
+if WINDOWS:
+    # clang of MSYS2 UCRT64 (docs/WINDOWS-HOST.md). The core is a program of
+    # Windows of its own, as upstream builds it there: --no-default-config
+    # keeps the POSIX layer of the host away from it (native_app.
+    # host_layer_config), and it reaches files through the wide functions of
+    # Windows with names in UTF-8 (fopen_wrap).
+    sys.path.insert(0, str(ROOT))
+    import neo98
+    CXX = shutil.which('clang++', path=neo98.tool_environment()['PATH'])
+    # tools/dosbox_pure_windows.h: what NEO98's code in the core takes from
+    # POSIX. A flag and a file of this build alone, so the files the other
+    # systems build from keep their text.
+    FLAGS += ['--no-default-config', '-include', 'neo98_windows.h']
+    EXTRA['neo98_windows.h'] = ROOT / 'tools/dosbox_pure_windows.h'
 
 
 def replace_once(text, marker, replacement):
@@ -1840,7 +1855,7 @@ def patch_dynrec_shutdown(text):
     # The FDE is valid for this reviewed emitter ABI only. A new register
     # allocation or prologue must be reviewed with its unwind description.
     architecture = PATCHES['src/cpu/core_dynrec/risc_armv8le.h'](
-        (SOURCE / 'src/cpu/core_dynrec/risc_armv8le.h').read_text())
+        (SOURCE / 'src/cpu/core_dynrec/risc_armv8le.h').read_text(encoding='utf-8'))
     for required in ('#define FC_ADDR HOST_r19', '#define FC_REGS_ADDR HOST_r20',
                      '#define FC_SEGS_ADDR HOST_r21', '#define readdata_addr HOST_r22',
                      'cache_addd( 0xa9bd7bfd )', 'cache_addd( 0x910003fd )',
@@ -2096,8 +2111,48 @@ static bool INLINE ValidHandle(Bit16u handle) {''')
 
 PATCHES['src/ints/ems.cpp'] = patch_ems
 
+def patch_windows_paths(text):
+    """Windows: the local drive of DOSBox and its list of a folder split a
+    host path at the backslash alone (CROSS_FILESPLIT), so a file a DOS
+    program made in the root of a drive never came into the list while the
+    folder ended in a slash: COMMAND.COM made the file of a redirection and
+    then did not find it. Applied to this build alone, so the text the other
+    systems build from stays as it is."""
+    for name in ('dir', 'over'):
+        text = replace_once(text, f"if ({name}[{name}.size() - 1] != '/') {name} += '/';",
+                            f"for (size_t at = 0; at != {name}.size(); at++) if ({name}[at] == '/') {name}[at] = '\\\\'; "
+                            f"if ({name}[{name}.size() - 1] != '\\\\') {name} += '\\\\';")
+    return text
+
+
+def windows_files():
+    """Windows: a long-name call that fails says so to DOS as well. It left
+    its error in AX alone, and COMMAND.COM, which asks DOS for the error of
+    the call it just made (INT 21h/59h), got that of an earlier call: after
+    the folder change it tries on a file name, or the open of a file that is
+    not there yet, it gave up, so `dir` of one file listed nothing and `copy`
+    copied nothing. By the code this is so on every system; it is corrected
+    in this build alone because the file is part of what a saved state of
+    the other systems depends on (state_identity)."""
+    text = replace_once((ROOT / 'tools/dosbox_pure_files.inc').read_text(encoding='utf-8'),
+                        'void LfnFail(Bit16u code) { reg_ax = code; CALLBACK_SCF(true); }',
+                        'void LfnFail(Bit16u code) { DOS_SetError(code); reg_ax = code; CALLBACK_SCF(true); }')
+    target = OUT / 'windows/neo98_files.inc'
+    if not target.is_file() or target.read_text(encoding='utf-8') != text:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding='utf-8', newline='\n')
+    return target
+
+
+if WINDOWS:
+    EXTRA['neo98_files.inc'] = windows_files()
+
+
 def patched_sources():
-    return {name: function((SOURCE / name).read_text()) for name, function in PATCHES.items()}
+    patched = {name: function((SOURCE / name).read_text(encoding='utf-8')) for name, function in PATCHES.items()}
+    if WINDOWS:
+        patched['dosbox_pure_libretro.cpp'] = patch_windows_paths(patched['dosbox_pure_libretro.cpp'])
+    return patched
 
 
 def sources():
@@ -2120,7 +2175,10 @@ def identity(patched):
     digest.update(json.dumps(FLAGS).encode())
     digest.update(json.dumps(sources()).encode())
     try:
-        digest.update(subprocess.check_output([CXX, '--version'], text=True, stderr=subprocess.DEVNULL).encode())
+        # Windows: without the configuration file of the host's POSIX layer,
+        # which the core is built without and which clang would name here.
+        digest.update(subprocess.check_output([CXX, *(['--no-default-config'] if WINDOWS else []), '--version'],
+                                              text=True, stderr=subprocess.DEVNULL).encode())
     except Exception:
         digest.update(b'unknown clang++')
     digest.update((SOURCE / 'neo98-import.json').read_bytes())
@@ -2161,7 +2219,7 @@ def archive_identity_sources():
         else:
             for name in RESUME_COMPAT_SOURCES:
                 if name in ARCHIVE_PATCHES:
-                    patched[name] = ARCHIVE_PATCHES[name]((SOURCE / name).read_text())
+                    patched[name] = ARCHIVE_PATCHES[name]((SOURCE / name).read_text(encoding='utf-8'))
                 else:
                     del patched[name]
             for name in RESUME_COMPAT_EXTRA:
@@ -2181,7 +2239,7 @@ def archive_identity_sources():
         normalized = patched[name]
         for current, prior in replacements:
             normalized = normalized.replace(current, prior)
-        if normalized == (SOURCE / name).read_text():
+        if normalized == (SOURCE / name).read_text(encoding='utf-8'):
             del patched[name]
     return patched, extra
 
@@ -2214,7 +2272,9 @@ def clone_tree(target):
     # that shares main's imports), cp -R would copy the link, and the patches
     # would then be written into the pinned source itself.
     origin = SOURCE.resolve()
-    if subprocess.run(['cp', '-Rc', str(origin), str(target)], capture_output=True).returncode:
+    if WINDOWS:
+        shutil.copytree(origin, target)
+    elif subprocess.run(['cp', '-Rc', str(origin), str(target)], capture_output=True).returncode:
         subprocess.run(['cp', '-R', str(origin), str(target)], check=True, capture_output=True)
     if target.is_symlink() or target.resolve() == origin:
         raise SystemExit(f'{target} is not a copy of {origin}; refusing to patch the pinned source')
@@ -2255,19 +2315,19 @@ def library(force=False, jobs=None):
     want = identity(patched)
     if not force and result.exists() and (OUT / 'lib' / DYLIB_NAME).exists():
         try:
-            if json.loads(stamp_path.read_text())['identity'] == want:
+            if json.loads(stamp_path.read_text(encoding='utf-8'))['identity'] == want:
                 return result
         except (OSError, ValueError, KeyError):
             pass
     source, objects = OUT / 'source', OUT / 'objects'
     clone_tree(source)
     for name, text in patched.items():
-        (source / name).write_text(text)
+        (source / name).write_text(text, encoding='utf-8', newline='\n')
     shutil.copy2(INTERFACE, source / 'neo98_dbp.h')
     for name, origin in EXTRA.items():
         shutil.copy2(origin, source / name)
     objects.mkdir(parents=True, exist_ok=True)
-    environment = dict(os.environ)
+    environment = neo98.tool_environment() if WINDOWS else dict(os.environ)
     # Indirect host builds need the same control as the --jobs entry point.
     workers = max(1, jobs or int(os.environ.get('NEO98_DOSBOX_JOBS', min(4, os.cpu_count() or 1))))
     failed = []
@@ -2285,23 +2345,32 @@ def library(force=False, jobs=None):
     result.parent.mkdir(parents=True, exist_ok=True)
     if result.exists():
         result.unlink()
-    archiver = 'llvm-ar' if sys.platform.startswith('linux') else 'ar'
+    archiver = 'llvm-ar' if sys.platform.startswith('linux') or WINDOWS else 'ar'
     subprocess.run([archiver, 'rcs', str(result), *map(str, built)], check=True,
                    env=neo98.tool_environment() if sys.platform.startswith('linux') else environment)
     dylib = OUT / 'lib' / DYLIB_NAME
     exports = OUT / 'lib' / 'exports.txt'
     if sys.platform.startswith('linux'):
         exports.write_text('{ global: ' + ' '.join(name[1:] + ';' for name in EXPORTS) + ' local: *; };\n')
+    elif WINDOWS:
+        # A module definition file: these names, beside the functions of
+        # libretro that the sources mark for export themselves.
+        exports = exports.with_suffix('.def')
+        exports.write_text('EXPORTS\n' + ''.join(name[1:] + '\n' for name in EXPORTS), encoding='utf-8', newline='\n')
     else:
         exports.write_text('\n'.join(EXPORTS) + '\n')
     temporary = dylib.with_suffix(f'.{os.getpid()}.dylib')
+    # Windows: the C++ library and the threads of MinGW are part of the image
+    # (-static), so each copy the host opens has its own and the program
+    # folder needs no further file for it.
     link_flags = ['-shared', '-fuse-ld=lld', '-Wl,-Bsymbolic', '-Wl,--version-script=' + str(exports)] if sys.platform.startswith('linux') else [
+        '--no-default-config', '-shared', '-fuse-ld=lld', '-static', str(exports)] if WINDOWS else [
         '-dynamiclib', '-Wl,-exported_symbols_list,' + str(exports), '-install_name', '@rpath/' + DYLIB_NAME]
     subprocess.run([CXX, *link_flags, '-pthread', '-flto', '-O2', *map(str, built), '-o', str(temporary)], check=True,
                    env=neo98.tool_environment() if sys.platform.startswith('linux') else environment)
     os.replace(temporary, dylib)
     stamp_path.write_text(json.dumps({'identity': want,
-                                      'version': json.loads((SOURCE / 'neo98-import.json').read_text())['version'],
+                                      'version': json.loads((SOURCE / 'neo98-import.json').read_text(encoding='utf-8'))['version'],
                                       'patched': sorted(patched), 'objects': len(built)}, indent=1) + '\n')
     return result
 

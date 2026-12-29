@@ -47,7 +47,11 @@
 #include <vector>
 
 #ifndef NEO98_DOSBOX_CORE
+#ifdef _WIN32
+#define NEO98_DOSBOX_CORE "build/dosbox-pure-host/lib/dosbox-pure.dll"
+#else
 #define NEO98_DOSBOX_CORE "build/dosbox-pure-host/lib/libdosbox-pure.dylib"
+#endif
 #endif
 #ifndef NEO98_DOS_CORE_ID
 #define NEO98_DOS_CORE_ID "unknown"
@@ -162,6 +166,52 @@ bool LoadDosCore(unsigned slot, Core &core, char *error, unsigned capacity)
         }
     }
 #endif
+#ifdef _WIN32
+    char executable[4096] = {};
+    if (const ssize_t count = (!library || !*library) ? readlink("/proc/self/exe", executable, sizeof executable - 1) : 0; count > 0)
+    {
+        // Beside the host, where a build puts it with the host's other
+        // libraries, then the build tree, as on Linux.
+        const auto base = std::filesystem::u8path(executable).parent_path();
+        for (const char *relative : {"dosbox-pure.dll", "../dosbox-pure-host/lib/dosbox-pure.dll"})
+        {
+            const auto candidate = base / relative;
+            if (std::filesystem::is_regular_file(candidate)) { packaged = candidate.u8string(); break; }
+        }
+    }
+    if (!library || !*library) library = packaged.empty() ? NEO98_DOSBOX_CORE : packaged.c_str();
+    // Windows keeps the file of a library that is open, so the copy stays
+    // until the process has ended; what processes that have ended left
+    // behind is removed here. The copy lies beside the library, in the
+    // temporary folder when that folder takes no file (an installed host).
+    namespace fs = std::filesystem;
+    const fs::path origin = fs::absolute(fs::u8path(library));
+    std::error_code ignored, copy_error;
+    fs::path copied_to;
+    for (const fs::path &folder : {origin.parent_path(), fs::temp_directory_path(ignored)})
+    {
+        if (folder.empty()) continue;
+        for (fs::directory_iterator entry(folder, ignored), end; !ignored && entry != end; entry.increment(ignored))
+        {
+            const std::string name = entry->path().filename().u8string();
+            unsigned long owner = 0; unsigned other = 0; int length = 0;
+            if (sscanf(name.c_str(), "neo98-dos-core-%lu-%u.dll%n", &owner, &other, &length) != 2 || length != (int)name.size()) continue;
+            char program[8];
+            if (readlink(("/proc/" + std::to_string(owner) + "/exe").c_str(), program, sizeof program) < 0)
+                fs::remove(entry->path(), ignored);
+        }
+        ignored.clear();
+        const fs::path target = folder / ("neo98-dos-core-" + std::to_string((unsigned long)getpid()) + "-" + std::to_string(slot) + ".dll");
+        if (fs::copy_file(origin, target, fs::copy_options::overwrite_existing, copy_error)) { copied_to = target; break; }
+    }
+    if (copied_to.empty())
+    {
+        snprintf(error, capacity, "the DOS machine %s could not be copied: %s", library, copy_error.message().c_str());
+        return false;
+    }
+    core.handle = dlopen(copied_to.u8string().c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!core.handle) fs::remove(copied_to, ignored);
+#else
     if (!library || !*library) library = packaged.empty() ? NEO98_DOSBOX_CORE : packaged.c_str();
     const char *temporary = getenv("TMPDIR");
     char copy[1024];
@@ -187,6 +237,7 @@ bool LoadDosCore(unsigned slot, Core &core, char *error, unsigned capacity)
     }
     core.handle = dlopen(copy, RTLD_NOW | RTLD_LOCAL);
     unlink(copy);
+#endif
     if (!core.handle)
     {
         snprintf(error, capacity, "the DOS machine could not be loaded: %s", dlerror());

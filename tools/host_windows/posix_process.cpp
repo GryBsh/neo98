@@ -242,6 +242,18 @@ int neo98_posix_setrlimit(int resource, const unsigned long long *limit)
     }
     return 0;
 }
+int neo98_posix_getrusage(long long *user_microseconds, long long *system_microseconds, long long *largest_kilobytes)
+{
+    FILETIME created, ended, kernel, user;
+    if (!GetProcessTimes(GetCurrentProcess(), &created, &ended, &kernel, &user)) { errno = EINVAL; return -1; }
+    // Windows counts in steps of 100 nanoseconds.
+    *user_microseconds = (long long)(((unsigned long long)user.dwHighDateTime << 32 | user.dwLowDateTime) / 10);
+    *system_microseconds = (long long)(((unsigned long long)kernel.dwHighDateTime << 32 | kernel.dwLowDateTime) / 10);
+    PROCESS_MEMORY_COUNTERS memory = {};
+    memory.cb = sizeof memory;
+    *largest_kilobytes = K32GetProcessMemoryInfo(GetCurrentProcess(), &memory, sizeof memory) ? (long long)(memory.PeakWorkingSetSize / 1024) : 0;
+    return 0;
+}
 unsigned neo98_posix_getpid(void) { return GetCurrentProcessId(); }
 
 int neo98_posix_spawn_addopen(SpawnActions *actions, int fd, const char *path, int flags, int mode)

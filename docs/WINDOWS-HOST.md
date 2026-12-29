@@ -2,8 +2,8 @@
 
 Neo98 builds and runs on 64-bit Windows 10 and 11 with the compilers of
 MSYS2. This host is experimental and newer than the Linux one: the Windows
-98 desktop, its programs, sound, networking, Direct3D on the graphics card
-and the command-line host work; MS-DOS programs, saved states, game
+98 desktop, its programs, MS-DOS programs, sound, networking, Direct3D on
+the graphics card and the command-line host work; saved states, game
 machines and the seamless view do not yet (see
 [What is missing](#what-is-missing)).
 
@@ -44,7 +44,10 @@ virtual environment is made on Windows.
 
 The first build fetches the pinned Unicorn 2.1.4, applies Neo98's patches
 and builds `libunicorn.dll` with gcc, CMake and Ninja; everything else is
-compiled with clang and linked with lld. The build puts every DLL of MSYS2
+compiled with clang and linked with lld. That includes the machine of the
+MS-DOS programs, `dosbox-pure.dll`, which the build of the host makes from
+the pinned DOSBox Pure with Neo98's patches (`tools/build_dosbox_pure.py`)
+and puts beside `neo98-host.exe`. The build puts every DLL of MSYS2
 that the two programs load beside them: `libunicorn.dll`, `SDL2.dll`,
 `SDL3.dll`, `libiconv-2.dll`, and the `libgcc_s_seh-1.dll` and
 `libwinpthread-1.dll` of the gcc that built Unicorn. It follows the imports
@@ -181,6 +184,31 @@ that chose the hosted Linux path now choose it on Windows too.
   virtual machine), `native+hv` (the two together) and `auto`, which is
   `native+hv` where Windows has the feature and `unicorn` where not, and
   what no value means.
+- **MS-DOS programs** run in DOSBox Pure, as on the other hosts
+  (`tools/host_dos_vm.cpp`): the MS-DOS Prompt, a DOS program started from
+  Windows and "Restart in MS-DOS mode". The core is a program of Windows of
+  its own, built without the POSIX layer below, as upstream builds it for
+  Windows. It keeps its machine in globals, so every DOS session opens a
+  copy of the DLL (`neo98-dos-core-PID-N.dll` beside it, in the temporary
+  folder when the program folder takes no file). Windows keeps the file of
+  a DLL that is open, so the copies stay until the host has ended, and the
+  next host that starts a DOS program removes those of hosts that are gone.
+  On x64 the core's code generator is the one for x86 hosts
+  (`core_dyn_x86`), whose helpers answer a fault by their return value: no
+  exception passes through generated code, and the unwind information of
+  the ARM64 generator (`tools/dosbox_pure_dynrec_unwind.h`) has no
+  counterpart here, as on Linux x64.
+  What the build changes for Windows alone is in
+  `tools/build_dosbox_pure.py` and `tools/dosbox_pure_windows.h`; the files
+  the other systems build from keep their text, because a saved state of a
+  DOS machine there depends on it. Two corrections are made that way. The
+  folder of a drive is handed to the core with backslashes: its list of a
+  folder splits a path at those alone, and a file a DOS program made in the
+  root of a drive stayed empty, since COMMAND.COM did not find the file it
+  had just made for a redirection. And a long-name call that fails records
+  its error with DOS, so that COMMAND.COM, which asks for it, goes on:
+  without that `copy` copied nothing and `dir` of one file listed nothing.
+  The command-line host has no DOS machine, as on Linux.
 - **Threads of the guest** are fibers with an assembly switch of their own,
   `src/fiber_x86_64_windows.S`. It follows the Windows x64 calling
   convention and switches the stack bounds in the TIB, so that C++
@@ -400,8 +428,8 @@ runs the tests that need no Windows 98, as CI does on the other systems
 test that needs Windows 98 counts as such; started by itself
 (`build/analysis-venv/bin/python tools/test_NAME.py`) such a test takes
 `build/win98-c`. `tools/public_tests.json` lists under
-`windows-x64` the tests of what this host does not have (MS-DOS programs,
-saved states, ARM64 programs, the host devices service, updates).
+`windows-x64` the tests of what this host does not have (saved states,
+ARM64 programs, the host devices service, updates).
 
 The tests are written for macOS and Linux. What they take for granted there
 is given to them in one place each instead of in every test. What concerns
@@ -502,7 +530,6 @@ of MSYS2 write a path, it is the file of the PC when there is one.
 
 - **DirectX of the stock installation is 6.1.** A game for DirectX 7 or
   later needs its runtime installed in Windows 98, as on a real PC.
-- **MS-DOS programs** and DOS boxes: the DOSBox core is not built here.
 - **Saved states and game machines**, and the **seamless view**.
 - **Serial ports**, the hardware manager and the host devices service.
 - **An installer and updates.** There is no package; the host runs from
@@ -513,18 +540,27 @@ of MSYS2 write a path, it is the file of the PC when there is one.
   Hypervisor Platform" is off, everything runs in Unicorn, and the first
   start of the desktop takes about half a minute on a current PC instead
   of ten seconds.
-- **Some of the tests.** Of the 452 tests that need Windows 98, 370 pass
+- **Some of the tests.** Of the 459 tests that need Windows 98, 399 pass
   on the engines the host chooses by itself (`native+hv`, two at a time)
-  and 39 need tools that are not in this tree. The numbers from here on
-  are those of Unicorn, where 368 pass. A pass over all of
+  and 39 need tools that are not in this tree. That is the pass over the
+  452 tests of before the DOS machine, where 370 passed, and after it a
+  pass over the DOS tests alone: 22 more of the 452 pass with it, and so
+  do the 7 that count as needing Windows 98 since. One of those,
+  `test_dos_dpmi_api_host.py`, passes where the clock of the PC is an hour
+  east of UTC, as on the machine its reference comes from: it compares the
+  time of a file in local time (203 of 205 checks elsewhere). The numbers
+  from here on are those of Unicorn before the DOS machine, where 368 of
+  the 452 passed. A pass over all of
   them with three at a time gave 366 and one with four at a time 359:
   scripts with fixed times come late where Unicorn runs the guest and
   other tests have the processor. `test_wheel_host.py` passes alone (four
   runs of four) and lost one to three of its twenty checks, other ones
   each time, in three passes with others beside it; the rest of those
   tests passed two at a time. Of
-  the other 45, 41 test what this list names as missing (23 of them MS-DOS
-  programs). Four are open, none by a host that stops or never ends:
+  the other 45, 41 tested what this list named as missing then, 23 of them
+  MS-DOS programs; 22 of those pass now, and the 23rd,
+  `test_linux_dos_settings.py`, builds the game machine of the Linux host.
+  Four are open, none by a host that stops or never ends:
   `test_device_manager_host.py` takes half an hour and misses the page of
   two devices of fourteen, whose script allows a fixed time for each page;
   `test_host_desktop_size.py` (19 of 21) loses the title of a click to the

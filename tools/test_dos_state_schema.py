@@ -13,8 +13,10 @@ from unittest.mock import patch
 import build_dosbox_pure as core
 
 # The identity covers the compiler flags, and those differ per platform
-# (-fPIC on Linux). Each value changes only on a reviewed archive change.
-REVIEWED = {'darwin': '99a508310b3e', 'linux': '0cbb36dc2606'}[sys.platform]
+# (-fPIC on Linux; on Windows the build's own flags, header and corrections,
+# tools/build_dosbox_pure.py). Each value changes only on a reviewed archive
+# change.
+REVIEWED = {'darwin': '99a508310b3e', 'linux': '0cbb36dc2606', 'win32': '8d2e7c4b4c88'}[sys.platform]
 
 
 class ArchiveIdentity(unittest.TestCase):

@@ -262,6 +262,8 @@ int main(int argc, char **argv)
             return 1;
         }
     }
+    // MS-DOS mode is a machine that ends with its program.
+    DosVm::EndWithProgram(X86::Application::DosModeBoot());
     static LinuxHost::Session session(argc, argv, options);
     struct SessionCleanup { ~SessionCleanup() { session.Stop(); } } session_cleanup;
     static SessionEnd session_end;
@@ -556,6 +558,13 @@ int main(int argc, char **argv)
             if (drive.letter == 'D' && !drive.cdrom) shell_state.drive_d = drive.directory;
             if (drive.cdrom) { shell_state.cdrom = drive.directory; shell_state.cdrom_letter = drive.letter; }
         }
+    // A DOS machine that runs gets a drive that came later, as a DOS box of
+    // Windows 98 does (HostDosVm, "DOSVM drives changed").
+    const auto refresh_dos = [&] {
+#ifdef NEO98_WITH_DOSBOX
+        session.RefreshDos(&roots);
+#endif
+    };
     // A file of the PC as the guest names it: in a mounted folder, or else
     // its own folder becomes the next free drive. That drive comes without
     // WM_DEVICECHANGE: Explorer answers the arrival of a drive with a folder
@@ -580,6 +589,7 @@ int main(int argc, char **argv)
                 roots[letter] = parent;
                 added_drives.push_back(std::move(drive));
                 session.app->ChangeMedium(letter, false);
+                refresh_dos();
                 guest = GuestPath(path, roots);
                 return !guest.empty();
             }
@@ -806,6 +816,7 @@ int main(int argc, char **argv)
                         changed_cdroms['D'].clear();
                     }
                     session.app->ChangeMedium('D');
+                    refresh_dos();
                     printf("NEO98 HOST drive D: fixed %s\n", request.path.c_str());
                 }
                 else WindowShell::Notice("Drive D:", "Could not mount the folder.");
@@ -871,6 +882,10 @@ int main(int argc, char **argv)
                 paused = !paused;
                 if (paused) release_input();
                 X86::Application::HostActivation(!paused);
+#ifdef NEO98_WITH_DOSBOX
+                // The DOS machines run on threads of their own.
+                HostDosVm::Pause(paused);
+#endif
                 texture_dirty = true;
             }
             else if (request.action == Action::Fullscreen) set_fullscreen(!fullscreen);

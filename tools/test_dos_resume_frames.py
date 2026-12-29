@@ -29,6 +29,9 @@ def main():
                     # serializers of the machine parts this test does not have.
                     *(['-Wl,-dead_strip'] if sys.platform == 'darwin' else
                       ['-ffunction-sections', '-fdata-sections', '-Wl,--gc-sections']),
+                    # Windows: its linker asks for every name before it drops
+                    # what nothing calls.
+                    *(['-fuse-ld=lld', '-Wl,-Xlink=-force:unresolved'] if sys.platform == 'win32' else []),
                     '-o', str(binary)], check=True, env=environment)
     return subprocess.run([str(binary)], check=False,
                           env=dict(os.environ, ASAN_OPTIONS='halt_on_error=1',

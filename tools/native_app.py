@@ -171,7 +171,8 @@ def fiber_source():
     return ROOT / ('src/fiber_x86_64.S' if native_x64() else 'src/fiber_aarch64.S')
 
 
-HOST_LAYER_FLAGS = ['-D_FILE_OFFSET_BITS=64', '-D_WIN32_WINNT=0x0A00']
+# _USE_MATH_DEFINES: M_PI and its kin, which a POSIX system has in <cmath>.
+HOST_LAYER_FLAGS = ['-D_FILE_OFFSET_BITS=64', '-D_WIN32_WINNT=0x0A00', '-D_USE_MATH_DEFINES']
 HOST_LAYER_LIBRARIES = ['-lws2_32', '-liphlpapi']
 
 
@@ -371,10 +372,16 @@ def build_windows_host(name, replaced, sanitized):
     shell = compile_objects(ROOT, [ROOT / 'tools/host_windows/window_shell.cpp'],
                             ['-std=c++17', '-O2', '-g', '-D_WIN32_WINNT=0x0A00', '--no-default-config', *cflags],
                             neo98.tool_environment(), ROOT / 'build/native-app/object-cache-fast')
+    # MS-DOS programs, as in the Linux host: the provider is linked in, and
+    # the core it opens goes beside the program with its other libraries.
+    from build_dosbox_pure import core_dylib
+    dos_vm = dos_vm_objects(FAST_FLAGS, ROOT / 'build/native-app/object-cache-fast')
+    cflags = [*cflags, '-DNEO98_WITH_DOSBOX']
+    runtime = [*runtime, core_dylib()]
     # -mwindows: no console window opens with the program; started from a
     # terminal it writes there (WindowShell::Console).
     binary = build_fast('neo98_windows.cpp', name, compile_flags=cflags, link_flags=libraries,
-                        extra_inputs=[*shell, *(vulkan_objects() if with_vulkan else [])], replaced=replaced)
+                        extra_inputs=[*shell, *dos_vm, *(vulkan_objects() if with_vulkan else [])], replaced=replaced)
     beside(binary, runtime)
     windows_dependencies(binary, runtime)
     # The tests name the host build/native-app/neo98-host, as it is called on
@@ -408,7 +415,7 @@ def dos_vm_objects(flags, cache):
     # The core is a dynamic library the provider opens once per session;
     # the provider knows where it lies.
     core = core_dylib()
-    objects = compile_objects(ROOT, [ROOT / 'tools/host_dos_vm.cpp'], [*flags, f'-DNEO98_DOSBOX_CORE="{core.relative_to(ROOT)}"', f'-DNEO98_DOS_CORE_ID="{state_identity()}"'],
+    objects = compile_objects(ROOT, [ROOT / 'tools/host_dos_vm.cpp'], [*flags, f'-DNEO98_DOSBOX_CORE="{core.relative_to(ROOT).as_posix()}"', f'-DNEO98_DOS_CORE_ID="{state_identity()}"'],
                               neo98.tool_environment(), cache)
     return objects
 
