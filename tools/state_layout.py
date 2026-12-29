@@ -738,6 +738,8 @@ def read_rules():
             continue
         if path.name.endswith('.macos.rules') and sys.platform != 'darwin':
             continue
+        if path.name.endswith('.windows.rules') and sys.platform != 'win32':
+            continue
         for number, line in enumerate(path.read_text().splitlines(), 1):
             text = line.split('#', 1)[0].strip()
             if not text:
@@ -1023,7 +1025,7 @@ def check_and_write(binary, output, types, variables, rules, quiet=False):
                       for address, name, obj in sorted(program_symbols(binary))]
     header = struct.pack('<8sIIIII', b'A98LAY04', len(type_records), len(field_records), len(variable_records),
                          len(symbol_records), len(strings))
-    if sys.platform.startswith('linux'):
+    if sys.platform.startswith('linux') or sys.platform == 'win32':
         uuid = build_identity(binary)
     else:
         identity = subprocess.run(['dwarfdump', '--uuid', str(binary)], capture_output=True, text=True, check=True).stdout.split()
@@ -1165,6 +1167,9 @@ def main():
 
 if sys.platform.startswith('linux'):
     from state_layout_elf import install
+    install(sys.modules[__name__])
+elif sys.platform == 'win32':
+    from state_layout_coff import install
     install(sys.modules[__name__])
 
 if __name__ == '__main__':

@@ -279,5 +279,15 @@
   },
   "tools/test_setup_failures.py": {
     "b5a6313e583ee4cdea29445ec56d7523b22c2170ae0d8d3cc1598dbaf3da13a1": "Text of the German Windows Setup pages, matched against the screen to drive the installation."
+  },
+  "tools/state_layout_coff.py": {
+    "90d276648c6c7540d5c5b90249fcaea161cf8a7633ba4977286e4084c4174829": "DWARF debug information entry identifier; not German prose.",
+    "9b15bd968039c9f82942b9e37f46f38293f87fc126fa7f71890c323f20cf20e0": "DWARF debug information entry identifier; not German prose.",
+    "02cc95c651750279a79d95859c8cb25356f31754b574de05575807b81e90c10d": "DWARF debug information entry identifier; not German prose.",
+    "f7b27f903b9abe1f929403c03e1a0d1006806df7b2b6c927034b1d1da055a39b": "DWARF debug information entry identifier; not German prose.",
+    "d0ead19de63eec7e4731daeed3c2d34d1164aef52ac4e8d9e70c972315c4e0da": "DWARF debug information entry identifier; not German prose."
+  },
+  "tools/test_windows_savestates.py": {
+    "b09132d3226e62042badd8874cea3a72e380ca7c96cf841cd4c49af55192f6e0": "Existing saved-state directory name required for backward compatibility; not a displayed UI label."
   }
 }

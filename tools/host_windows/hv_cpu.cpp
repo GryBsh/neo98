@@ -1030,6 +1030,47 @@ class HvCpu final : public Cpu
         }
         return Apply(first, end - 1) ? unsigned(CpuError::Ok) : unsigned(CpuError::Map);
     }
+    // A context keeps what the processor holds of a segment beside its
+    // selector, which no register of the interface sets: it travels whole,
+    // to a processor of this engine and build.
+    const char *StateRefusal() const override { return nullptr; }
+    unsigned ContextBytes() override { return sizeof(HvContext); }
+    bool ContextExport(const CpuContext *context, void *out) override
+    {
+        if (!context || !out) return false;
+        memcpy(out, context, sizeof(HvContext));
+        return true;
+    }
+    bool ContextImport(CpuContext *context, const void *in) override
+    {
+        if (!context || !in) return false;
+        memcpy(static_cast<void *>(context), in, sizeof(HvContext));
+        return true;
+    }
+    // ---------------------------------------------------------- saved states
+    // Every run of mapped pages with the same rights and the same backing
+    // (src/x86_cpu.h); the bridge and a device are not among the spans.
+    bool Regions(RegionVisitor visitor, void *context) override
+    {
+        auto host_at = [&](unsigned page) -> unsigned char * {
+            if (!(rights[page] & (Hosted | Copied))) return nullptr;
+            unsigned first = 0;
+            const Host *host = HostAt(page * Page, first);
+            return host ? host->host + (uint64_t(page) * Page - first) : nullptr;
+        };
+        for (const auto &span : spans)
+            for (unsigned page = span.first; page < span.second;)
+            {
+                unsigned char *host = host_at(page);
+                unsigned stop = page + 1;
+                while (stop < span.second && (rights[stop] & 7) == (rights[page] & 7) &&
+                       host_at(stop) == (host ? host + uint64_t(stop - page) * Page : nullptr))
+                    ++stop;
+                visitor(context, page * Page, (stop - page) * Page, rights[page] & 7, host);
+                page = stop;
+            }
+        return true;
+    }
     unsigned MapDevice(unsigned address, unsigned size, DeviceAccess access, void *context) override
     {
         if (device_access || !access || Range(address, size, false)) return CpuError::Argument;

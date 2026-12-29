@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// The command line of the game machines on Linux, as tools/neo98_host.cpp
-// has it on macOS, with the same options and the same lines:
+// The command line of the game machines on Linux and on Windows, as
+// tools/neo98_host.cpp has it on macOS, with the same options and the same
+// lines:
 // --game-machine-create PROGRAM [--game-machine-name NAME] [--game-machine-arguments TEXT]
 // --game-machine-list
 // --game-machine-delete NAME
@@ -62,7 +63,11 @@ inline void UseSettingsMachine(int argc, char **argv)
 inline std::string StateRevision()
 {
     const char *given = getenv("NEO98_REVISION");
+#ifdef _WIN32
+    return given && *given ? given : "windows-x64";
+#else
     return given && *given ? given : "linux-x64";
+#endif
 }
 // The exit code, or -1 when the command line asks for none of these.
 inline int GameMachineCommand(int argc, char **argv)

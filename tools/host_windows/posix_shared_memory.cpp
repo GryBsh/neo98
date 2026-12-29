@@ -10,6 +10,21 @@
 
 namespace WindowsSharedMemory
 {
+namespace
+{
+// free of the layer asks for a block from any thread (posix_process.cpp).
+SRWLOCK lock = SRWLOCK_INIT;
+struct Shared
+{
+    Shared() { AcquireSRWLockShared(&lock); }
+    ~Shared() { ReleaseSRWLockShared(&lock); }
+};
+struct Exclusive
+{
+    Exclusive() { AcquireSRWLockExclusive(&lock); }
+    ~Exclusive() { ReleaseSRWLockExclusive(&lock); }
+};
+} // namespace
 std::vector<Block> &Blocks()
 {
     static std::vector<Block> blocks;
@@ -37,12 +52,21 @@ void *Allocate(uint64_t bytes, void *reserved, bool committed)
         CloseHandle(section);
         return nullptr;
     }
+    const Exclusive held;
     Blocks().push_back({static_cast<unsigned char *>(host), bytes, section});
     return host;
+}
+uint64_t Bytes(const void *host)
+{
+    const Shared held;
+    for (const auto &block : Blocks())
+        if (block.host == host) return block.bytes;
+    return 0;
 }
 bool Find(const void *host, uint64_t bytes, void *&handle, uint64_t &offset)
 {
     const auto pointer = reinterpret_cast<uintptr_t>(host);
+    const Shared held;
     for (const auto &block : Blocks())
     {
         const auto base = reinterpret_cast<uintptr_t>(block.host);
@@ -57,15 +81,20 @@ bool Find(const void *host, uint64_t bytes, void *&handle, uint64_t &offset)
 }
 bool Free(void *host)
 {
-    auto &blocks = Blocks();
-    for (size_t i = 0; i < blocks.size(); ++i)
-        if (blocks[i].host == host)
-        {
-            UnmapViewOfFile(host);
-            CloseHandle(blocks[i].handle);
-            blocks.erase(blocks.begin() + i);
-            return true;
-        }
-    return false;
+    void *handle = nullptr;
+    {
+        const Exclusive held;
+        auto &blocks = Blocks();
+        for (size_t i = 0; i < blocks.size() && !handle; ++i)
+            if (blocks[i].host == host)
+            {
+                handle = blocks[i].handle;
+                blocks.erase(blocks.begin() + i);
+            }
+    }
+    if (!handle) return false;
+    UnmapViewOfFile(host);
+    CloseHandle(handle);
+    return true;
 }
 } // namespace WindowsSharedMemory

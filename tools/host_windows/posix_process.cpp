@@ -18,15 +18,18 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
+#include "../../src/windows_shared_memory.h"
 
 extern "C"
 {
 int neo98_posix_error(unsigned long windows_error);
 void __cdecl _free_base(void *block);
 void *__cdecl _malloc_base(size_t bytes);
+void *__cdecl _calloc_base(size_t count, size_t bytes);
+void *__cdecl _realloc_base(void *block, size_t bytes);
 int open(const char *path, int flags, ...);
+size_t neo98_state_allocation_bytes(const void *block);
 }
 
 namespace
@@ -50,33 +53,51 @@ std::string Narrow(const wchar_t *text)
     return narrow;
 }
 
-// Blocks of posix_memalign and aligned_alloc. They come from _aligned_malloc,
-// which free of the C runtime cannot release; free below asks this set first.
-// Every such block starts on a page, so one test of the address spares
-// almost every other free the lock.
+// Every live block of malloc, calloc, realloc, posix_memalign and
+// aligned_alloc of this program, by its first byte, with the bytes that were
+// asked for. Two things read it. free: a block of posix_memalign comes from
+// _aligned_malloc, which free of the C runtime cannot release. And a saved
+// state (src/x86_state_fields.cpp): it asks of any number whether it is the
+// start of a block and how long that block is, which the heap of Windows
+// answers only for a number that is one (tools/host_state_alloc_linux.cpp
+// is the same list for glibc).
+// The list's own memory goes around malloc and free below, and is released
+// outside the lock: free asks the list under the lock, and a list that
+// released its entry through free from inside that question waited for the
+// lock its own thread held.
 constexpr size_t AlignedPage = 4096;
-SRWLOCK aligned_lock = SRWLOCK_INIT;
-// The set's own memory goes around free below. free asks the set under the
-// lock, and the set releases a node or its table from inside that question:
-// when such a block began on a page, free asked the set once more, waited
-// for the lock its own thread held, and the host stood still for good. That
-// happened about once in some hundred starts of a guest program.
-template <class T> struct RuntimeMemory
+struct Allocation { const void *base; size_t bytes; Allocation *next; bool aligned; };
+constexpr size_t AllocationBuckets = 16384;
+Allocation *allocations[AllocationBuckets];
+SRWLOCK allocation_lock = SRWLOCK_INIT;
+size_t AllocationBucket(const void *block) { return (reinterpret_cast<uintptr_t>(block) >> 4) % AllocationBuckets; }
+void Remember(void *block, size_t bytes, bool aligned = false)
 {
-    using value_type = T;
-    RuntimeMemory() = default;
-    template <class U> RuntimeMemory(const RuntimeMemory<U> &) {}
-    T *allocate(size_t count)
-    {
-        if (void *block = _malloc_base(count * sizeof(T))) return static_cast<T *>(block);
-        throw std::bad_alloc();
-    }
-    void deallocate(T *block, size_t) { _free_base(block); }
-    template <class U> bool operator==(const RuntimeMemory<U> &) const { return true; }
-    template <class U> bool operator!=(const RuntimeMemory<U> &) const { return false; }
-};
-using AlignedBlocks = std::unordered_set<void *, std::hash<void *>, std::equal_to<void *>, RuntimeMemory<void *>>;
-AlignedBlocks *aligned_blocks;
+    if (!block) return;
+    auto *entry = static_cast<Allocation *>(_malloc_base(sizeof(Allocation)));
+    if (!entry) return;
+    entry->base = block; entry->bytes = bytes; entry->aligned = aligned;
+    AcquireSRWLockExclusive(&allocation_lock);
+    Allocation *&first = allocations[AllocationBucket(block)];
+    entry->next = first; first = entry;
+    ReleaseSRWLockExclusive(&allocation_lock);
+}
+enum class Kind { Unknown, Plain, Aligned };
+// Takes the block off the list and says what it was; its bytes to *bytes.
+Kind Forget(const void *block, size_t *bytes = nullptr)
+{
+    AcquireSRWLockExclusive(&allocation_lock);
+    Allocation **at = &allocations[AllocationBucket(block)];
+    while (*at && (*at)->base != block) at = &(*at)->next;
+    Allocation *found = *at;
+    if (found) *at = found->next;
+    ReleaseSRWLockExclusive(&allocation_lock);
+    if (!found) return Kind::Unknown;
+    const Kind kind = found->aligned ? Kind::Aligned : Kind::Plain;
+    if (bytes) *bytes = found->bytes;
+    _free_base(found);
+    return kind;
+}
 
 // The processes posix_spawn started, by their number.
 std::mutex children_lock;
@@ -147,21 +168,98 @@ __attribute__((constructor(101))) void StartLayer()
 
 extern "C"
 {
+size_t neo98_state_allocation_bytes(const void *block)
+{
+    if (!block) return 0;
+    AcquireSRWLockShared(&allocation_lock);
+    const Allocation *entry = allocations[AllocationBucket(block)];
+    while (entry && entry->base != block) entry = entry->next;
+    const size_t bytes = entry ? entry->bytes : 0;
+    ReleaseSRWLockShared(&allocation_lock);
+    return bytes;
+}
+void *malloc(size_t bytes)
+{
+    void *block = _malloc_base(bytes);
+    const int error = errno;
+    Remember(block, bytes);
+    errno = error;
+    return block;
+}
+void *calloc(size_t count, size_t bytes)
+{
+    void *block = _calloc_base(count, bytes);
+    const int error = errno;
+    Remember(block, count * bytes);
+    errno = error;
+    return block;
+}
 void free(void *block)
 {
     if (!block) return;
-    if (!(reinterpret_cast<uintptr_t>(block) & (AlignedPage - 1)) && aligned_blocks)
+    const int error = errno;
+    switch (Forget(block))
     {
-        AcquireSRWLockExclusive(&aligned_lock);
-        const bool aligned = aligned_blocks->erase(block) != 0;
-        ReleaseSRWLockExclusive(&aligned_lock);
-        if (aligned)
-        {
-            _aligned_free(block);
-            return;
-        }
+    case Kind::Aligned: _aligned_free(block); break;
+    case Kind::Plain: _free_base(block); break;
+    default:
+        // Not of this list: a section (a view starts on 64 KiB), which a
+        // loaded state gives an owner that knows only free; or a block the
+        // C runtime made itself.
+        if ((reinterpret_cast<uintptr_t>(block) & 0xffff) || !WindowsSharedMemory::Free(block)) _free_base(block);
     }
-    _free_base(block);
+    errno = error;
+}
+void *realloc(void *block, size_t bytes)
+{
+    if (!block) return malloc(bytes);
+    // A block of posix_memalign, or a section of a loaded state: the heap
+    // of Windows cannot move either. Their owner keeps the contract of
+    // realloc, and the new block is an ordinary one.
+    const size_t section = (reinterpret_cast<uintptr_t>(block) & 0xffff) ? 0 : size_t(WindowsSharedMemory::Bytes(block));
+    size_t old_bytes = section;
+    Kind kind = Kind::Unknown;
+    if (!section)
+    {
+        AcquireSRWLockShared(&allocation_lock);
+        const Allocation *entry = allocations[AllocationBucket(block)];
+        while (entry && entry->base != block) entry = entry->next;
+        if (entry) { old_bytes = entry->bytes; kind = entry->aligned ? Kind::Aligned : Kind::Plain; }
+        ReleaseSRWLockShared(&allocation_lock);
+    }
+    if (section || kind == Kind::Aligned)
+    {
+        if (!bytes) { free(block); return nullptr; }
+        void *result = malloc(bytes);
+        if (!result) return nullptr;
+        memcpy(result, block, bytes < old_bytes ? bytes : old_bytes);
+        free(block);
+        return result;
+    }
+    Forget(block);
+    void *result = _realloc_base(block, bytes);
+    const int error = errno;
+    // A failure leaves the old block as it was; no bytes release it.
+    if (result) Remember(result, bytes);
+    else if (bytes && kind == Kind::Plain) Remember(block, old_bytes);
+    errno = error;
+    return result;
+}
+// The copies the C runtime would make with its own malloc. (_strdup and
+// _wcsdup are imports by their declaration and stay the runtime's.)
+char *strdup(const char *text)
+{
+    const size_t bytes = strlen(text) + 1;
+    char *copy = static_cast<char *>(malloc(bytes));
+    if (copy) memcpy(copy, text, bytes);
+    return copy;
+}
+wchar_t *wcsdup(const wchar_t *text)
+{
+    const size_t bytes = (wcslen(text) + 1) * sizeof(wchar_t);
+    auto *copy = static_cast<wchar_t *>(malloc(bytes));
+    if (copy) memcpy(copy, text, bytes);
+    return copy;
 }
 void *neo98_posix_aligned_alloc(size_t alignment, size_t bytes)
 {
@@ -169,10 +267,7 @@ void *neo98_posix_aligned_alloc(size_t alignment, size_t bytes)
     if (alignment & (alignment - 1)) { errno = EINVAL; return nullptr; }
     void *block = _aligned_malloc(bytes ? bytes : 1, alignment < AlignedPage ? AlignedPage : alignment);
     if (!block) { errno = ENOMEM; return nullptr; }
-    AcquireSRWLockExclusive(&aligned_lock);
-    if (!aligned_blocks) aligned_blocks = new AlignedBlocks;
-    aligned_blocks->insert(block);
-    ReleaseSRWLockExclusive(&aligned_lock);
+    Remember(block, bytes, true);
     return block;
 }
 int neo98_posix_memalign(void **out, size_t alignment, size_t bytes)
@@ -280,10 +375,25 @@ int neo98_posix_spawn_addclose(SpawnActions *actions, int fd)
 }
 // The child gets the three standard streams the actions name and those of
 // this process otherwise; no other handle reaches it.
-int neo98_posix_spawn(int *pid, const char *file, const SpawnActions *actions, const void *, char *const arguments[], char *const[],
-                      int search)
+int neo98_posix_spawn(int *pid, const char *file, const SpawnActions *actions, const void *, char *const arguments[],
+                      char *const environment[], int search)
 {
     if (!file || !arguments || !arguments[0]) return EINVAL;
+    // An environment of the caller's own making goes to the new process as
+    // it is (a host that starts another one, tools/host_game_machine.h); the
+    // one of this process, or none, is inherited.
+    std::vector<wchar_t> variables;
+    if (environment && environment != _environ)
+    {
+        for (int i = 0; environment[i]; ++i)
+        {
+            const std::wstring variable = Wide(environment[i]);
+            variables.insert(variables.end(), variable.begin(), variable.end());
+            variables.push_back(0);
+        }
+        if (variables.empty()) variables.push_back(0);
+        variables.push_back(0);
+    }
     std::wstring line;
     for (int i = 0; arguments[i]; ++i) Quote(line, Wide(arguments[i]));
     std::wstring program = Wide(file);
@@ -363,7 +473,9 @@ int neo98_posix_spawn(int *pid, const char *file, const SpawnActions *actions, c
         std::vector<wchar_t> command(line.begin(), line.end());
         command.push_back(0);
         if (!CreateProcessW(program.c_str(), command.data(), nullptr, nullptr, TRUE,
-                            CREATE_NO_WINDOW | (limited ? EXTENDED_STARTUPINFO_PRESENT : 0), nullptr, nullptr, &startup.StartupInfo, &process))
+                            CREATE_NO_WINDOW | (limited ? EXTENDED_STARTUPINFO_PRESENT : 0) |
+                                (variables.empty() ? 0 : CREATE_UNICODE_ENVIRONMENT),
+                            variables.empty() ? nullptr : variables.data(), nullptr, &startup.StartupInfo, &process))
             error = neo98_posix_error(GetLastError());
         if (limited) DeleteProcThreadAttributeList(attributes);
     }
@@ -468,7 +580,9 @@ int neo98_posix_dlclose(void *library)
     return 0;
 }
 const char *neo98_posix_dlerror(void) { return *library_error ? library_error : nullptr; }
-// No symbol table to read a name from: the module alone.
+// The module, and the name when the address is the start of something the
+// module exports (a saved state names a function of a library that way,
+// src/x86_state_fields.cpp); a module of Windows has no other symbols.
 int neo98_posix_dladdr(const void *address, void *out)
 {
     struct Info { const char *dli_fname; void *dli_fbase; const char *dli_sname; void *dli_saddr; };
@@ -485,6 +599,22 @@ int neo98_posix_dladdr(const void *address, void *out)
     info->dli_fbase = module;
     info->dli_sname = nullptr;
     info->dli_saddr = nullptr;
+    const auto *base = reinterpret_cast<const unsigned char *>(module);
+    const auto *headers = reinterpret_cast<const IMAGE_NT_HEADERS *>(base + reinterpret_cast<const IMAGE_DOS_HEADER *>(base)->e_lfanew);
+    const auto &directory = headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!directory.VirtualAddress || directory.Size < sizeof(IMAGE_EXPORT_DIRECTORY)) return 1;
+    const auto *exports = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY *>(base + directory.VirtualAddress);
+    const auto *functions = reinterpret_cast<const DWORD *>(base + exports->AddressOfFunctions);
+    const auto *names = reinterpret_cast<const DWORD *>(base + exports->AddressOfNames);
+    const auto *ordinals = reinterpret_cast<const WORD *>(base + exports->AddressOfNameOrdinals);
+    const uintptr_t wanted = reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(base);
+    for (DWORD i = 0; i < exports->NumberOfNames; ++i)
+        if (ordinals[i] < exports->NumberOfFunctions && functions[ordinals[i]] == wanted)
+        {
+            info->dli_sname = reinterpret_cast<const char *>(base + names[i]);
+            info->dli_saddr = const_cast<void *>(address);
+            break;
+        }
     return 1;
 }
 // Memory of posix/sys/mman.h. A mapping is a reservation of Windows; its

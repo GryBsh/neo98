@@ -59,6 +59,13 @@ def clone_machine(machine):
     pristine = win98_c.use_pristine()
     shutil.rmtree(machine, ignore_errors=True)
     machine.mkdir(parents=True)
+    if sys.platform == 'win32':
+        # No cp there; the copy keeps the times, which a state compares.
+        shutil.copytree(pristine, machine / 'C')
+        (machine / 'C' / win98_c.PRISTINE_MANIFEST).unlink(missing_ok=True)
+        if win98_c.journal(pristine).is_file():
+            shutil.copy2(win98_c.journal(pristine), machine / 'C.registry')
+        return machine
     subprocess.run(['cp', *(['-c'] if __import__('sys').platform == 'darwin' else ['--reflink=auto']), '-R', str(pristine) + '/', str(machine / 'C')], check=True)
     (machine / 'C' / win98_c.PRISTINE_MANIFEST).unlink(missing_ok=True)
     if win98_c.journal(pristine).is_file():

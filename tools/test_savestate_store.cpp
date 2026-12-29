@@ -25,6 +25,9 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#ifdef _WIN32
+#include <spawn.h>
+#endif
 #include <string>
 #include <sys/wait.h>
 #include <vector>
@@ -232,6 +235,18 @@ struct Fixture
         settings.game_source = normal;
         HostGameMachine::SaveSettings(folder, settings);
         WriteHost(folder + "/C-Schicht.registry", "journal one");
+        Context();
+    }
+    // The game machine a fixture of another process made on `made`: nothing
+    // is written (CutAt on Windows).
+    explicit Fixture(const std::string &made) : normal(made)
+    {
+        folder = HostGameMachine::Directory(normal) + "/Spiel";
+        layer = HostGameMachine::Layer(folder);
+        Context();
+    }
+    void Context()
+    {
         State::ContextOf(folder, "rev-1", context);
         context.engines = {{"dos", "dos-1-kern"}, {"windows", "windows-0"}};
     }
@@ -716,18 +731,44 @@ void Layers(const std::string &work)
                                     !State::Present(bare.folder + "/C-Schicht.registry"));
 }
 
-// Runs `work` in a child that ends at `step`; true when it ended there.
-template <class Work> bool CutAt(const std::string &step, Work work)
+// One write of the store: "save" a state named `argument`, "load" or
+// "delete" the state `argument`.
+void Write(Fixture &f, const std::string &kind, const std::string &argument)
+{
+    std::string error;
+    if (kind == "save")
+        f.Save(argument);
+    else if (kind == "load")
+        State::Restore(f.folder, argument, error);
+    else if (kind == "delete")
+        State::Delete(f.folder, argument, error);
+}
+
+// Runs a write in a child that ends at `step`; true when it ended there.
+// Windows has no fork: the child there is this program again, which finds
+// the game machine of the fixture on disk (main, --cut).
+std::string program;
+bool CutAt(const std::string &step, Fixture &f, const char *kind, const std::string &argument)
 {
     fflush(stdout);
+#ifdef _WIN32
+    setenv("NEO98_SAVESTATE_STOP", step.c_str(), 1);
+    const char *arguments[] = {program.c_str(), "--cut", f.normal.c_str(), kind, argument.c_str(), nullptr};
+    pid_t child = 0;
+    const int error = posix_spawn(&child, program.c_str(), nullptr, nullptr, const_cast<char *const *>(arguments), nullptr);
+    unsetenv("NEO98_SAVESTATE_STOP");
+    if (error)
+        return false;
+#else
     const pid_t child = fork();
     if (!child)
     {
         setenv("NEO98_SAVESTATE_STOP", step.c_str(), 1);
         State::StopCounts().clear();
-        work();
+        Write(f, kind, argument);
         _exit(0);
     }
+#endif
     int status = 0;
     waitpid(child, &status, 0);
     return WIFEXITED(status) && WEXITSTATUS(status) == 86;
@@ -755,7 +796,7 @@ void Cut(const std::string &work)
     // Saving, cut at every step before the state is in its place.
     for (const char *step : {"save-machine", "save-copy:1", "save-copy:4", "save-copy:7", "save-ini", "save-rename"})
     {
-        const bool cut = CutAt(step, [&] { f.Save("Halb"); });
+        const bool cut = CutAt(step, f, "save", "Halb");
         Check(std::string("cut: saving ends at ") + step, cut);
         Check(std::string("cut: ") + step + " leaves no state in the list", f.List().size() == 1 && State::Count(f.folder) == 1);
         Check(std::string("cut: ") + step + " leaves the machine on its state", State::Current(f.folder) == one);
@@ -764,7 +805,7 @@ void Cut(const std::string &work)
         Check(std::string("cut: after the next start nothing of it is left (") + what + ")", what.empty());
     }
     // Cut after the rename: the state is whole, the machine does not stand on it yet.
-    Check("cut: saving ends at save-current", CutAt("save-current", [&] { f.Save("Ganz"); }));
+    Check("cut: saving ends at save-current", CutAt("save-current", f, "save", "Ganz"));
     State::Recover(f.folder);
     auto list = f.List();
     Check("cut: the state is whole", list.size() == 2 && list[1].usable && list[1].name == "Ganz" && list[1].parent == one);
@@ -776,7 +817,7 @@ void Cut(const std::string &work)
     // Loading, cut before the mark: nothing happened.
     for (const char *step : {"load-copy:1", "load-copy:5", "load-copy:7", "load-ready"})
     {
-        Check(std::string("cut: loading ends at ") + step, CutAt(step, [&] { std::string e; State::Restore(f.folder, one, e); }));
+        Check(std::string("cut: loading ends at ") + step, CutAt(step, f, "load", one));
         Check(std::string("cut: ") + step + " left the layer alone", Difference(layer_two, DigestOf(f.layer)).empty());
         State::Recover(f.folder);
         const std::string what = Difference(folder_two, DigestOf(f.folder));
@@ -787,7 +828,7 @@ void Cut(const std::string &work)
                                             "load-swap:6", "load-swap:20", "load-swap:48", "load-current"};
     for (const auto &step : swaps)
     {
-        Check("cut: loading ends at " + step, CutAt(step, [&] { std::string e; State::Restore(f.folder, one, e); }));
+        Check("cut: loading ends at " + step, CutAt(step, f, "load", one));
         State::Recover(f.folder);
         const std::string what = Difference(layer_one, DigestOf(f.layer));
         Check("cut: after " + step + " the next start finishes the load (" + what + ")", what.empty());
@@ -809,17 +850,17 @@ void Cut(const std::string &work)
         WriteHost(f.folder + "/C-Schicht.registry", "journal two");
     }
     // A load run twice in a row and one over a load that was cut.
-    Check("cut: a load cut before the mark, then a whole one", CutAt("load-copy:2", [&] { std::string e; State::Restore(f.folder, one, e); }) &&
+    Check("cut: a load cut before the mark, then a whole one", CutAt("load-copy:2", f, "load", one) &&
                                                                    State::Restore(f.folder, one, error) &&
                                                                    Difference(layer_one, DigestOf(f.layer)).empty());
     Check("cut: the same load again changes nothing", State::Restore(f.folder, one, error) && Difference(layer_one, DigestOf(f.layer)).empty());
 
     // Deleting in the middle, cut.
     const std::string two = f.Save("Two"), three = f.Save("Three");
-    Check("cut: deleting ends after the children moved", CutAt("delete-children", [&] { std::string e; State::Delete(f.folder, two, e); }));
+    Check("cut: deleting ends after the children moved", CutAt("delete-children", f, "delete", two));
     State::Recover(f.folder);
     Check("cut: the state is still there, its child already hangs higher", f.Find(two).usable && f.Find(three).parent == one && f.Find(three).usable);
-    Check("cut: deleting ends after the folder left the list", CutAt("delete-renamed", [&] { std::string e; State::Delete(f.folder, two, e); }));
+    Check("cut: deleting ends after the folder left the list", CutAt("delete-renamed", f, "delete", two));
     Check("cut: the state is not listed", f.Find(two).id.empty() && f.List().size() == 2);
     State::Recover(f.folder);
     bool leftovers = false;
@@ -835,11 +876,18 @@ void Cut(const std::string &work)
 
 int main(int argc, char **argv)
 {
+    if (argc == 5 && !strcmp(argv[1], "--cut"))
+    {
+        Fixture f{std::string(argv[2])};
+        Write(f, argv[3], argv[4]);
+        return 0;
+    }
     if (argc < 2)
     {
         fprintf(stderr, "usage: test-savestate-store WORK\n");
         return 2;
     }
+    program = argv[0];
     const std::string work = argv[1];
     printf("copies: %s\n", getenv("NEO98_COPY_PLAIN") && *getenv("NEO98_COPY_PLAIN") == '1' ? "plain" : "clone");
     Basics(work);

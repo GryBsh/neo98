@@ -72,5 +72,12 @@ int neo98_posix_futimens(int fd, const struct timespec times[2]);
 #define UTIME_OMIT (-2l)
 #ifdef __cplusplus
 static inline int futimens(int fd, const struct timespec times[2]) { return neo98_posix_futimens(fd, times); }
+// utimensat of a path as it stands: no folder to start from, and a link is
+// not followed, which Windows does not do for the times either.
+#ifndef AT_FDCWD
+#define AT_FDCWD (-100)
+#define AT_SYMLINK_NOFOLLOW 0x100
+#endif
+static inline int utimensat(int, const char *path, const struct timespec times[2], int) { return neo98_posix_utimens(path, times); }
 #endif
 #endif

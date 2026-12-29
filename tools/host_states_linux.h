@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include "host_savestate.h"
+#ifdef _WIN32
+// The Windows host has this class too: its window of the states is
+// tools/host_windows/state_window.cpp, its notices those of its own window.
+#include "host_state_window.h"
+#include "host_windows/input_script.h"
+#else
 #include "host_state_window_linux.h"
+#endif
 #include "host_machine_state.h"
 #include "linux_session.h"
 #include <filesystem>
@@ -32,7 +39,15 @@ class States
         return app && app->DosVmProcess() ? (X86::Application::DosSettingsStateOpen() ? HostMachineState::DosUi() : HostMachineState::Dos())
                                           : HostMachineState::Windows();
     }
-    static std::string Revision() { const char *v = getenv("NEO98_REVISION"); return v && *v ? v : "linux-x64"; }
+    static std::string Revision()
+    {
+        const char *v = getenv("NEO98_REVISION");
+#ifdef _WIN32
+        return v && *v ? v : "windows-x64";
+#else
+        return v && *v ? v : "linux-x64";
+#endif
+    }
     HostSaveState::Context Context() const
     {
         HostSaveState::Context context;
@@ -101,7 +116,7 @@ class States
     HostStateWindow::Model Model() const
     {
         HostStateWindow::Model model;
-        model.game = std::filesystem::path(folder).filename().string(); model.save_reason = Blocked(); model.can_save = model.save_reason.empty();
+        model.game = HostGameMachine::Leaf(folder); model.save_reason = Blocked(); model.can_save = model.save_reason.empty();
         for (const auto &state : HostSaveState::List(Context()))
         {
             HostStateWindow::Row row;

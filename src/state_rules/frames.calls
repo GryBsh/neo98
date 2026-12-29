@@ -54,7 +54,7 @@ resumable  X86::Application::FaultBox sites=1  # final exception UI recorded sep
 resumable  X86::Application::Api sites=13  # callback/modal gates preserve their stated tail; GetMessage/PeekMessage record only a requested native settings section and its original arguments
 resumable  X86::Application::BuildMessageBox sites=2  # record HostMessageBox, when it is the handler of its gate (TakeFresh); FinishMessageBox is the rest
 resumable  X86::Application::CallWindowProcedure sites=6  # hands the tail CallWindow passes on to the procedure of the window (the MS-DOS window and its text area among them) and to DialogProcedure, on the straight way only; CallWindow passes none when a WH_CALLWNDPROCRET hook waits for the answer
-resumable  X86::Application::SendDispatch sites=2  # passes the tail on the straight window path and on the one synchronous cross path (another process or thread) when the sender has no WH_CALLWNDPROCRET hook to call after the answer
+resumable  X86::Application::SendDispatch sites=2 llvm23=3  # passes the tail on the straight window path and on the one synchronous cross path (another process or thread) when the sender has no WH_CALLWNDPROCRET hook to call after the answer. The clang 23 of the Windows host merges the five GiveTail(tail) of the source into three, not two
 resumable  X86::Application::DialogMessage sites=3  # out of the modal loop: Enter, Escape and the final button mnemonic command keep their continuation
 resumable  X86::Application::DialogProcedure sites=1  # record HostDialogProcedure around the procedure of the program; entered again, it does not reset the result
 resumable  X86::Application::DialogProcedure::E::Call sites=3  # the call of DialogProcedure into the program, or the rest of it out of a state (ResumeInner)
@@ -145,7 +145,7 @@ transient  X86::Application::CryptoAcquire sites=1  # one callback inside a call
 transient  X86::Application::CryptoProviderCall::lambda::call sites=24  # provider callback retains the enclosing crypto operation
 transient  X86::Application::DdeCallback sites=1  # one callback inside a call; not inlined
 transient  X86::Application::DdeRemoteTransaction sites=1  # a DDEML client waits inside its call for the answer of a server elsewhere, at most the timeout it gave
-transient  X86::Application::DeliverApcs sites=1  # one callback inside a call
+transient  X86::Application::DeliverApcs sites=1 llvm23=2  # one callback inside a call; the Windows host has it twice, as the Linux host does
 transient  X86::Application::DrawStateApi::lambda::call sites=1  # one callback inside a call
 transient  X86::Application::EditWordBreak sites=2  # one callback inside a call
 transient  X86::Application::EnhancedPlay sites=1  # one callback inside a call
@@ -271,7 +271,7 @@ resumable  X86::Application::PropertySheetEnvironment::ContinueRemove sites=2  #
 resumable  X86::Application::PropertySheetEnvironment::Notify sites=1  # stages a guest notification and records its result/cleanup
 resumable  X86::Application::PropertySheetEnvironment::Phase sites=32  # only its own typed registered operation passes TailRecord; slot/thread/phase validated when saving
 resumable  X86::Application::ResumePropertyWork sites=4  # resolves the exact typed operation or the tightly registered modal/nonclient cleanup
-resumable  X86::Application::PropertySheetEnvironment::Begin sites=32  # creates a typed operation for the exact caller and clears inherited tail promises
+resumable  X86::Application::PropertySheetEnvironment::Begin sites=32 llvm23=26  # creates a typed operation for the exact caller and clears inherited tail promises. The Windows host: its GiveTail and PushHostFrame for each of its 13 callers, as frames.linux.calls counts them
 resumable  X86::Application::PropertySheetEnvironment::ContinueApply sites=1  # restores veto/page index/result/change flags before applying the remaining pages
 resumable  X86::Application::PropertySheetEnvironment::ContinueCommand sites=2  # resumes cancellation, application or the reverse extra-notification loop exactly once
 resumable  X86::Application::PropertySheetEnvironment::ContinueSetCurrent sites=2  # keeps index, direction and tab selection result across KILLACTIVE and SETACTIVE
@@ -317,5 +317,5 @@ transient  X86::Application::DebugApi sites=1  # waits for a debuggee lifecycle 
 transient  X86::Application::HalDrawPrimitives2 sites=1  # DDRAW RVA 1B178..1B1F4 parses one opaque token without calls/waits; cursor, output allocation and remaining DP2 commands must finish before saving
 transient  X86::Application::ServeHostDesktopIcons sites=1  # original ImageList_GetIcon while refreshing the host's desktop mask; no save inside the temporary snapshot
 
-resumable  X86::Application::ButtonProcedure sites=5  # records only final parent notifications and the zero return; BM_CLICK sends the press untracked (brief, transient) and records the release, which holds the parent notification. The GiveTail(TailNone) after BM_CLICK and the one after the space key are merged into one
+resumable  X86::Application::ButtonProcedure sites=5 llvm23=6  # records only final parent notifications and the zero return; BM_CLICK sends the press untracked (brief, transient) and records the release, which holds the parent notification. The GiveTail(TailNone) after BM_CLICK and the one after the space key are merged into one; the clang 23 of the Windows host keeps both
 resumable  X86::Application::ButtonProcedure::lambda::call sites=3  # parent notification after capture and check-state work

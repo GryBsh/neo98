@@ -7,7 +7,7 @@
 #include "gdi_state.h"
 #include <stdio.h>
 #include <string.h>
-#if defined(__APPLE__) || defined(__linux__)
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
 #include <cxxabi.h>
 #include <dlfcn.h>
 #ifdef __APPLE__
@@ -17,9 +17,18 @@
 #include <mach/mach_vm.h>
 #include <malloc/malloc.h>
 #else
+// Linux and Windows: libstdc++, and a list of the live blocks of the
+// allocator that keeps the bytes each was asked for.
+#ifdef _WIN32
+#include "../tools/windows_state_platform.h"
+#include "windows_shared_memory.h"
+namespace StatePlatform = WindowsStatePlatform;
+#else
 #include "../tools/linux_state_platform.h"
-#define malloc_size LinuxStatePlatform::AllocationSize
-#define malloc_good_size LinuxStatePlatform::GoodSize
+namespace StatePlatform = LinuxStatePlatform;
+#endif
+#define malloc_size StatePlatform::AllocationSize
+#define malloc_good_size StatePlatform::GoodSize
 #endif
 #include <sys/mman.h>
 #include <stdint.h>
@@ -245,7 +254,7 @@ struct In
 uint64_t &Word(uint64_t address) { return *reinterpret_cast<uint64_t *>(address); }
 namespace Tree
 {
-#ifdef __linux__
+#if defined(__linux__) || defined(_WIN32)
 constexpr uint64_t Left = 16, Right = 24, Parent = 8, Black = 0;
 constexpr uint64_t Begin = 24, End = 8, Size = 40;
 uint64_t Next(uint64_t node)
@@ -294,7 +303,7 @@ void Make(uint64_t map, const std::vector<uint64_t> &nodes)
         ++levels;
     const bool full = (((size_t)1 << levels) - 1) == nodes.size();
     const uint64_t root = Build(nodes, 0, nodes.size(), map + End, 1, full ? 0 : levels);
-#ifdef __linux__
+#if defined(__linux__) || defined(_WIN32)
     *reinterpret_cast<unsigned *>(map + End) = 0;
     Word(map + 16) = root;
     Word(map + 32) = nodes.empty() ? map + End : nodes.back();
@@ -308,7 +317,7 @@ void Make(uint64_t map, const std::vector<uint64_t> &nodes)
 // The count of a shared_ptr an object of a loaded state hangs on. The one
 // the saving process had belonged to its library; this one keeps the object
 // for good, so an object that was shared is never destroyed after a load.
-#ifdef __linux__
+#if defined(__linux__) || defined(_WIN32)
 using SharedCount = std::_Sp_counted_base<__gnu_cxx::_S_atomic>;
 struct Kept final : SharedCount
 {
@@ -1054,8 +1063,8 @@ struct Writer
     // smallest request the allocator answers with a block of this size.
     static uint64_t Slack(uint64_t block)
     {
-#ifdef __linux__
-        // The Linux registry records requested bytes, without allocator padding.
+#if defined(__linux__) || defined(_WIN32)
+        // The registry of Linux and Windows records requested bytes, without allocator padding.
         return 0;
 #else
         uint64_t low = block / 2, high = block;
@@ -1326,7 +1335,7 @@ bool SetLayout(const void *bytes, size_t size, char *error, size_t error_bytes)
         command = reinterpret_cast<const load_command *>(reinterpret_cast<const char *>(command) + command->cmdsize);
     }
 #else
-    const auto image = LinuxStatePlatform::MainImage();
+    const auto image = StatePlatform::MainImage();
     made->slide = image.slide; made->image_begin = image.begin;
     made->image_end = image.end; made->writable_begin = image.writable;
 #endif
@@ -1443,8 +1452,8 @@ bool SaveRegions(Sink &sink)
             if (!put(0)) return false;
             continue;
         }
-#ifdef __linux__
-        for (const auto &run : LinuxStatePlatform::WritableRuns(region.base, region.bytes))
+#if defined(__linux__) || defined(_WIN32)
+        for (const auto &run : StatePlatform::WritableRuns(region.base, region.bytes))
         {
             const uint64_t from = run.begin, to = run.end;
 #else
@@ -1522,6 +1531,10 @@ bool LoadRegions(Source &source, char *error, size_t error_bytes)
             // This process has not reserved it yet.
 #ifdef __linux__
             void *reserved = LinuxSharedMemory::Allocate(bytes, nullptr, PROT_NONE);
+            if (reserved)
+#elif defined(_WIN32)
+            // A section without pages yet: mprotect below gives them.
+            void *reserved = WindowsSharedMemory::Allocate(bytes, nullptr, false);
             if (reserved)
 #else
             void *reserved = mmap(nullptr, bytes, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
@@ -2033,12 +2046,18 @@ struct FieldReader
 #ifdef __linux__
             if (!(bytes & 4095)) block = LinuxSharedMemory::AllocateAligned(bytes, o.aligned);
             else
+#elif defined(_WIN32)
+            // A view of a section starts on 64 KiB, the most a block asks for.
+            if (!(bytes & 4095)) block = WindowsSharedMemory::Allocate(bytes);
+            else
 #endif
             if (posix_memalign(&block, (size_t)1 << (o.aligned > 16 ? 16 : o.aligned), bytes)) block = nullptr;
             if (block && malloc_size(block) != bytes)
             {
 #ifdef __linux__
                 if (!LinuxSharedMemory::Free(block))
+#elif defined(_WIN32)
+                if (!WindowsSharedMemory::Free(block))
 #endif
                 free(block);
                 block = nullptr;
@@ -2315,7 +2334,7 @@ struct FieldReader
                         else
                             {
                             count = found->second;
-#ifdef __linux__
+#if defined(__linux__) || defined(_WIN32)
                             count->_M_add_ref_copy();
 #else
                             count->__add_shared();

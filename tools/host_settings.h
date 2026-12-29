@@ -414,7 +414,13 @@ inline bool AppMode(int argc, char **argv) { return argc < 2 || (argv[1][0] == '
 inline bool RedirectLog()
 {
     struct stat info;
+#ifdef _WIN32
+    // A program of Windows without a console, started from Explorer or a
+    // launcher, has no standard output at all.
+    const bool nowhere = fstat(1, &info) ? true : S_ISCHR(info.st_mode) && !isatty(1);
+#else
     const bool nowhere = !fstat(1, &info) && S_ISCHR(info.st_mode) && !isatty(1);
+#endif
     const char *forced = getenv("NEO98_LOG_TO_FILE");
     if (!nowhere && !(forced && *forced == '1'))
         return false;
@@ -425,6 +431,16 @@ inline bool RedirectLog()
     rename(log.c_str(), (directory + "/host-session.prev.log").c_str());
     if (!freopen(log.c_str(), "a", stdout))
         return false;
+#ifdef _WIN32
+    // Without a standard error there is no stream to point at the file.
+    if (fileno(stderr) < 0)
+    {
+        if (!freopen(log.c_str(), "a", stderr))
+            return false;
+        setvbuf(stderr, nullptr, _IONBF, 0);
+    }
+    else
+#endif
     dup2(fileno(stdout), 2);
     setvbuf(stdout, nullptr, _IOLBF, 0);
     return true;

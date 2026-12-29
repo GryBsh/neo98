@@ -60,8 +60,8 @@ def main():
             strip=2 if 'b/neo98/src/' in a.patch.read_text() else 1
             subprocess.run(['git','apply',f'-p{strip}',str(a.patch.resolve())],cwd=runtime,check=True)
     (runtime/'tools').mkdir(exist_ok=True);shutil.copy2(ROOT/'tools/test_clipboard_native.cpp',runtime/'tools/test_clipboard_native.cpp')
-    # The saved states of src/ include the Linux platform header of tools/.
-    shutil.copy2(ROOT/'tools/linux_state_platform.h',runtime/'tools/linux_state_platform.h')
+    # The saved states of src/ include the platform headers of tools/.
+    for header in ('linux_state_platform.h','windows_state_platform.h'):shutil.copy2(ROOT/'tools'/header,runtime/'tools'/header)
     environment=os.environ.copy();environment['PATH']='/opt/homebrew/opt/llvm/bin:'+environment.get('PATH','');environment['UBSAN_OPTIONS']='halt_on_error=1'
     libs=[]
     for dll,items in IMPORTS.items():

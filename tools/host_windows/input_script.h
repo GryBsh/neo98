@@ -5,6 +5,7 @@
 // names here is this host's own.
 #pragma once
 #include "window_shell.h"
+#include "../host_savestate.h"
 #include <cstring>
 #include <functional>
 #include <string>
@@ -20,7 +21,7 @@ inline bool Perform(const char *name, const char *path)
     static const std::pair<const char *, const char *> other[] = {
         {"scale-1", "scale1"}, {"scale-2", "scale2"}, {"cdrom-insert", "cdrom"}, {"cdrom-eject", "eject"},
         {"edit-cut", "cut"}, {"edit-copy", "copy"}, {"edit-paste", "paste"}, {"network-online", "network"},
-        {"open-program", "open"},
+        {"open-program", "open"}, {"state-list", "states"}, {"game-machine-create", "game-create"},
         // Open without the question about a game machine, which this host
         // never asks.
         {"open-normal", "open"}};
@@ -28,6 +29,9 @@ inline bool Perform(const char *name, const char *path)
         if (!strcmp(name, from)) { name = to; break; }
     return WindowShell::Perform(name, path);
 }
+// A message of the host itself, as the saved states have them
+// (tools/host_states_linux.h).
+inline void Notice(const char *title, const char *message) { WindowShell::Notice(title, message); }
 }
 namespace LinuxGtk
 {
@@ -49,9 +53,3 @@ class Clipboard
     void Describe(const char *) {}
     std::string ReadText() { return {}; }
 };
-namespace HostSaveState
-{
-// The time taking a saved state cost, which the clock of a script leaves
-// out. This host has no saved states.
-inline double SaveSeconds() { return 0; }
-}

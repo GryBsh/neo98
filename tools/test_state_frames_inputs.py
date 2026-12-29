@@ -60,7 +60,7 @@ int main(int argc, char **) { Guest g; return Invoke(g,argc)+Tail(g,argc); }
                 subprocess.run(['clang++',target,'-O2','-g','-c',str(root/f'{name}.cpp'),'-o',str(root/f'{name}.o')],
                                env=env,check=True)
             binary = root / 'fixture'
-            subprocess.run(['ld64.lld','-arch','arm64','-platform_version','macos','13.0','13.0','-e','_main',
+            subprocess.run([shutil.which('ld64.lld'),'-arch','arm64','-platform_version','macos','13.0','13.0','-e','_main',
                             '-undefined','dynamic_lookup',str(root/'caller.o'),str(root/'callee.o'),'-o',str(binary)],
                            env=env,check=True)
             with patch.object(state_frames,'CACHE',root/'cache'):

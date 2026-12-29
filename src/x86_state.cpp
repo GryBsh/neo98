@@ -15,6 +15,9 @@
 #ifdef __linux__
 #include "../tools/linux_state_platform.h"
 #endif
+#ifdef _WIN32
+#include "../tools/windows_state_platform.h"
+#endif
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
@@ -192,6 +195,9 @@ bool BuildIdentity(unsigned char out[16])
 #endif
 #ifdef __linux__
     if (LinuxStatePlatform::Identity(out)) return true;
+#endif
+#ifdef _WIN32
+    if (WindowsStatePlatform::Identity(out)) return true;
 #endif
     memset(out, 0, 16);
     return false;

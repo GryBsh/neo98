@@ -20,9 +20,6 @@
       "test_media_center_host.py": "Media Center has no Windows host; the test drives the Linux host under X11 or the Mac host",
       "test_multitouch_host.py": "ARM64 programs are a feature of the Mac host; tools/arm64_sdk.py is not ported",
       "test_release_bundle.py": "packages and updates are missing on Windows",
-      "test_savestates_command.py": "saved states are missing in the Windows host",
-      "test_state_address_typedef.py": "saved states are missing in the Windows host",
-      "test_state_frames_inputs.py": "saved states are missing in the Windows host",
       "test_update_app.py": "packages and updates are missing on Windows",
       "test_update_package.py": "packages and updates are missing on Windows"
     }

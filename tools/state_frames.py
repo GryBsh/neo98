@@ -218,7 +218,14 @@ def read_list():
 def compilers_of(binary):
     """The major versions of clang the .comment section of an ELF file
     names, one for each compiler whose objects are linked in; none for a
-    Mach-O program."""
+    Mach-O program. A program of Windows has no such section: there the
+    producers its debug information names say it."""
+    if sys.platform == 'win32':
+        try:
+            data = Path(binary).read_bytes()
+        except OSError:
+            return set()
+        return {int(version) for version in re.findall(rb'clang version (\d+)\.', data)}
     try:
         text = subprocess.run(['readelf', '-p', '.comment', str(binary)], capture_output=True, text=True,
                               errors='replace', env=dict(os.environ, LC_ALL='C')).stdout

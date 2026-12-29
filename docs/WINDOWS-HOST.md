@@ -3,8 +3,8 @@
 Neo98 builds and runs on 64-bit Windows 10 and 11 with the compilers of
 MSYS2. This host is experimental and newer than the Linux one: the Windows
 98 desktop, its programs, MS-DOS programs, sound, networking, Direct3D on
-the graphics card and the command-line host work; saved states, game
-machines and the seamless view do not yet (see
+the graphics card, game machines with their saved states and the
+command-line host work; the seamless view does not yet (see
 [What is missing](#what-is-missing)).
 
 There are two programs, both in `build/native-app`:
@@ -146,9 +146,9 @@ and exits.
 
 | Menu | Items |
 | --- | --- |
-| File | Open program…, Quit |
+| File | Open program…, Open as game machine…, Game machines, Quit |
 | Edit | Cut, Copy, Paste (Ctrl+X, C, V for the program in front) |
-| Machine | Pause, Restart, Send Ctrl+Alt+Delete, Start menu, Write crash report |
+| Machine | Pause, Restart, Save state, Load latest state, States…, Send Ctrl+Alt+Delete, Start menu, Write crash report |
 | View | Scale 1x to 4x, Full screen (F11) |
 | Drives | Folder as drive D:…, Insert CD-ROM image…, Insert folder as CD-ROM…, Eject CD-ROM |
 | Network | Internet connected |
@@ -157,6 +157,45 @@ Ctrl+Alt lets go of a mouse that a game holds. Alt and F10 go to Windows
 98, not to the menu bar of the window. Without `--scale`, the window is as
 large as the monitor's scaling makes everything else. Text and pictures on
 the clipboard go both ways.
+
+### Game machines and saved states
+
+A game machine is a second machine for one program: it reads the drive of
+the normal machine and writes into a folder of its own, so a game cannot
+change Windows 98, and it alone can save states. **File → Open as game
+machine…** asks for a program of drive C: or D: and makes one; **File →
+Game machines** lists them and starts one in a window of its own. From a
+terminal:
+
+```sh
+build/native-app/neo98-host.exe --game-machine-create 'C:\GAMES\GAME.EXE' --game-machine-name Game
+build/native-app/neo98-host.exe --game-machine-list
+build/native-app/neo98-host.exe --game-machine Game
+build/native-app/neo98-host.exe --game-machine-delete Game
+```
+
+The folder of a game machine lies in `Spielmaschinen` beside drive C:
+(`build\win98-c.Spielmaschinen\Game`). It holds the write layers, the
+settings, the states, a log and `Game.cmd`, which starts the game machine
+from Explorer or a shortcut (`tools/host_game_machine.h` names the files).
+
+A saved state is the whole machine, memory and processors, with the files
+the game has written and a picture. In a game machine **Machine → Save
+state** writes one, **Load latest state** goes back to the newest, and
+**States…** opens the list: the pictures, names and times, with Load,
+Rename and Delete. Before a state is loaded the host saves an automatic
+one ("Before loading"), of which the newest five stay. Loading starts the
+host over with the state; the machine then stands still until the first
+key or click. For a game machine that does not run, `--game-machine-states
+NAME` lists its states, and `--game-machine-state-save`, `-load`, `-delete`
+and `-rename` (with `--state ID` and `--state-name TEXT`) keep and bring
+back its files (`tools/host_game_machine_command_linux.h`).
+
+A state names the layout of the machine that wrote it; one of another
+layout is listed as "does not fit" and is not loaded. That of a Windows
+program (`windows-N-windows-native`) is this host's own: the states of
+the Mac and Linux hosts do not fit here, nor these there. That of a DOS
+game depends on the DOS machine alone.
 
 ## How the port works
 
@@ -241,6 +280,24 @@ that chose the hosted Linux path now choose it on Windows too.
   `libshaderc_shared.dll`, which the build puts beside the program with
   `vulkan-1.dll`, the Vulkan loader. A PC without a Vulkan driver gets no
   3D device and everything else as before.
+- **Saved states** are the ones of the other hosts (`src/x86_state*.cpp`,
+  `tools/host_savestate.h`), with what a Windows program needs answered
+  here. The table that says where every variable of the runtime lies comes
+  from the debug information of the built program, read by
+  `tools/state_layout_coff.py`: a PE program has no file symbols, so the
+  map of the linker (`neo98-host.exe.map`) says which object a static
+  belongs to, and the objects are compiled with DWARF 5, whose address
+  table names a variable that has no linkage name. The addresses are
+  relative to the start of the program, which Windows loads somewhere else
+  on every start, and the build is known by the GUID of its debug
+  directory. The state wants every block of memory back at its address:
+  `malloc` and its kin of the POSIX layer keep a list of the live blocks
+  with their sizes (`posix_process.cpp`), and `posix_state.cpp` tells
+  where the program lies and which pages can be written. Both engines
+  hand over their mappings and registers, and a state saved on one is
+  loaded on the other. The window of the states is `tools/host_windows/state_window.cpp`, Win32
+  with GDI+ for the pictures. The host has no `exec`: a load starts a
+  second process and waits for it.
 - **Ping** has no socket on Windows that a user without administrator
   rights may open. `socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP)` of the layer
   is a loopback datagram socket, and an echo request sent on it goes out
@@ -319,7 +376,7 @@ Limits:
 - Windows keeps pages of its own at 7FFE0000 in every process. The guest
   sees those instead of its own; `OLE32.DLL` of Windows 98 ends on the
   first of them.
-- No saved states, no 3DNow!.
+- No 3DNow!.
 
 `NEO98_NATIVE_STATS=1` prints for each process how often the guest was
 entered, how many gates and faults it took, how often FS was restored and
@@ -400,9 +457,9 @@ calls take 144 ms on Unicorn and on the direct engine and 1168 ms with
 `hv`; the pair has the 144 ms. `NEO98_NATIVE_STATS=1` prints entries,
 gates, faults, cancelled runs and mapping calls for each processor.
 
-Limits: `CPUID` and `RDTSC` answer for the PC; no saved states; the
-partition takes guest physical addresses up to 128 TiB, and the host uses
-at most 4096 slots at a time.
+Limits: `CPUID` and `RDTSC` answer for the PC; the partition takes guest
+physical addresses up to 128 TiB, and the host uses at most 4096 slots at
+a time.
 
 ## Diagnostics
 
@@ -428,8 +485,8 @@ runs the tests that need no Windows 98, as CI does on the other systems
 test that needs Windows 98 counts as such; started by itself
 (`build/analysis-venv/bin/python tools/test_NAME.py`) such a test takes
 `build/win98-c`. `tools/public_tests.json` lists under
-`windows-x64` the tests of what this host does not have (saved states,
-ARM64 programs, the host devices service, updates).
+`windows-x64` the tests of what this host does not have (ARM64 programs,
+the host devices service, updates).
 
 The tests are written for macOS and Linux. What they take for granted there
 is given to them in one place each instead of in every test. What concerns
@@ -518,9 +575,11 @@ and `windows=1` lists the guest windows that have a button on the taskbar.
 Steps this host does not take yet, each named on the terminal when a script
 uses it: the clipboard of the PC (`pbtext`, `pbfiles`, `pbimage`, `pbdump`:
 a test must not write to the clipboard of the person at the PC, and the
-host has no private one yet), `hostshot` and `mask`, `hand`,
-saved states (`state`, `wstate`), `touch`, `menu=describe` and the
-`native-` steps of the seamless view.
+host has no private one yet), `hostshot` and `mask`, `hand`, `touch`,
+`menu=describe` and the `native-` steps of the seamless view.
+`state-window=open`, `describe`, `select=NAME`, `load`, `save=NAME`,
+`rename=NAME`, `keep`, `delete`, `close` and `png=FILE` drive the window
+of the states and print what it shows.
 
 `--exe` takes a path of Windows 98 (`C:\WINDOWS\NOTEPAD.EXE`) or a file of
 the PC. A drive letter starts both here: with forward slashes, as the tools
@@ -530,7 +589,14 @@ of MSYS2 write a path, it is the file of the PC when there is one.
 
 - **DirectX of the stock installation is 6.1.** A game for DirectX 7 or
   later needs its runtime installed in Windows 98, as on a real PC.
-- **Saved states and game machines**, and the **seamless view**.
+- **The seamless view.**
+- **Of saved states:** a 32-bit Windows program is saved and loaded on
+  the engines of the PC alone. Where the "Windows Hypervisor Platform" is
+  off, or with `NEO98_CPU=unicorn`, the host says so instead of saving,
+  and a state that is loaded there starts the game over with the files of
+  the state; a DOS game is saved everywhere. The menu items have no keys
+  yet, and a game machine keeps of its view the scale, full screen and the
+  network switch.
 - **Serial ports**, the hardware manager and the host devices service.
 - **An installer and updates.** There is no package; the host runs from
   its build folder, and setup runs from the command line. The setup
@@ -540,9 +606,12 @@ of MSYS2 write a path, it is the file of the PC when there is one.
   Hypervisor Platform" is off, everything runs in Unicorn, and the first
   start of the desktop takes about half a minute on a current PC instead
   of ten seconds.
-- **Some of the tests.** Of the 459 tests that need Windows 98, 399 pass
+- **Some of the tests.** Of the 461 tests that need Windows 98, 401 pass
   on the engines the host chooses by itself (`native+hv`, two at a time)
-  and 39 need tools that are not in this tree. That is the pass over the
+  and 39 need tools that are not in this tree: one pass over all of them
+  with game machines and saved states in the host, whose two tests are the
+  ones that came to the 459 of before. Of those 459, 399 passed. That was
+  the pass over the
   452 tests of before the DOS machine, where 370 passed, and after it a
   pass over the DOS tests alone: 22 more of the 452 pass with it, and so
   do the 7 that count as needing Windows 98 since. One of those,

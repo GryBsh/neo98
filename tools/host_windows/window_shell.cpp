@@ -24,11 +24,14 @@ enum : unsigned
     IdScale1, IdScale2, IdScale3, IdScale4, IdFullscreen,
     IdDriveD, IdCdromImage, IdCdromFolder, IdEject,
     IdNetwork,
+    IdGameCreate, IdGameNone, IdStateSave, IdStateLoad, IdStates,
+    IdGameFirst = 400, IdGameLast = 499,
 };
 HWND window = nullptr;
-HMENU bar = nullptr;
+HMENU bar = nullptr, games_menu = nullptr;
 WNDPROC previous = nullptr;
 std::deque<Request> requests;
+std::function<void()> before_menu;
 State shown;
 bool shown_once = false;
 
@@ -93,8 +96,19 @@ bool Command(unsigned id, const char *path = nullptr)
     static const COMDLG_FILTERSPEC programs[] = {
         {L"Programs and CD images", L"*.exe;*.com;*.bat;*.pif;*.lnk;*.iso;*.cue"}, {L"All files", L"*.*"}};
     static const COMDLG_FILTERSPEC images[] = {{L"CD images", L"*.iso;*.cue"}, {L"All files", L"*.*"}};
+    static const COMDLG_FILTERSPEC games[] = {{L"Programs", L"*.exe;*.com;*.bat"}, {L"All files", L"*.*"}};
+    if (id >= IdGameFirst && id <= IdGameLast)
+    {
+        if (id - IdGameFirst >= shown.games.size()) return false;
+        Queue(Action::GameLaunch, 0, shown.games[id - IdGameFirst].folder);
+        return true;
+    }
     switch (id)
     {
+    case IdGameCreate: QueuePath(Action::GameCreate, path, L"Open as game machine", false, games, 2); return true;
+    case IdStateSave: Queue(Action::StateSave, 0, path ? path : ""); return true;
+    case IdStateLoad: Queue(Action::StateLoad, 0, path ? path : ""); return true;
+    case IdStates: Queue(Action::StateList); return true;
     case IdOpen: QueuePath(Action::Open, path, L"Open program", false, programs, 2); return true;
     case IdQuit: Queue(Action::Quit); return true;
     case IdCut: Queue(Action::Edit, 'X'); return true;
@@ -119,6 +133,7 @@ LRESULT CALLBACK Procedure(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam
 {
     // A choice in the menu bar; accelerators and controls have none here.
     if (message == WM_COMMAND && !lparam && HIWORD(wparam) == 0 && Command(LOWORD(wparam))) return 0;
+    if (message == WM_ENTERMENULOOP && before_menu) before_menu();
     // Alt and F10 are keys of the guest: they do not open this menu bar.
     if (message == WM_SYSCOMMAND && (wparam & 0xfff0) == SC_KEYMENU) return 0;
     return CallWindowProcW(previous, hwnd, message, wparam, lparam);
@@ -189,6 +204,9 @@ bool Attach(SDL_Window *sdl_window)
     bar = CreateMenu();
     HMENU file = Popup(bar, L"&File");
     AppendMenuW(file, MF_STRING, IdOpen, L"&Open program...");
+    AppendMenuW(file, MF_STRING, IdGameCreate, L"Open as &game machine...");
+    games_menu = Popup(file, L"Game &machines");
+    AppendMenuW(games_menu, MF_STRING | MF_GRAYED, IdGameNone, L"(none yet)");
     AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(file, MF_STRING, IdQuit, L"&Quit");
     HMENU edit = Popup(bar, L"&Edit");
@@ -198,6 +216,10 @@ bool Attach(SDL_Window *sdl_window)
     HMENU machine = Popup(bar, L"&Machine");
     AppendMenuW(machine, MF_STRING, IdPause, L"&Pause");
     AppendMenuW(machine, MF_STRING, IdReboot, L"&Restart");
+    AppendMenuW(machine, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(machine, MF_STRING, IdStateSave, L"Sa&ve state");
+    AppendMenuW(machine, MF_STRING, IdStateLoad, L"&Load latest state");
+    AppendMenuW(machine, MF_STRING, IdStates, L"S&tates...");
     AppendMenuW(machine, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(machine, MF_STRING, IdCtrlAltDelete, L"Send Ctrl+Alt+&Delete");
     AppendMenuW(machine, MF_STRING, IdStartMenu, L"&Start menu");
@@ -262,6 +284,8 @@ void GpuShow(bool show, int &width, int &height)
     if (now.right != width || now.bottom != height || !visible)
         SetWindowPos(gpu_window, HWND_TOP, 0, 0, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
+void *Handle() { return window; }
+void BeforeMenu(std::function<void()> refresh) { before_menu = std::move(refresh); }
 void ShowMenu(bool show)
 {
     if (!window || !bar) return;
@@ -271,7 +295,25 @@ void ShowMenu(bool show)
 void Update(const State &state)
 {
     if (!bar || (shown_once && state == shown)) return;
+    if (!shown_once || !(state.games == shown.games))
+    {
+        while (GetMenuItemCount(games_menu) > 0) DeleteMenu(games_menu, 0, MF_BYPOSITION);
+        if (state.games.empty()) AppendMenuW(games_menu, MF_STRING | MF_GRAYED, IdGameNone, L"(none yet)");
+        for (size_t i = 0; i < state.games.size() && i <= IdGameLast - IdGameFirst; ++i)
+        {
+            // An ampersand in a name is no key of the menu.
+            std::wstring text;
+            for (const wchar_t c : Wide(state.games[i].name)) { text += c; if (c == L'&') text += c; }
+            if (state.games[i].running) text += L" (running)";
+            AppendMenuW(games_menu, MF_STRING | (state.games[i].running ? MF_GRAYED : 0), IdGameFirst + unsigned(i), text.c_str());
+        }
+    }
     shown = state; shown_once = true;
+    // Game machines are made from the normal machine, and only they have states.
+    EnableMenuItem(bar, IdGameCreate, state.game ? MF_GRAYED : MF_ENABLED);
+    EnableMenuItem(bar, IdStateSave, state.game && state.states_save ? MF_ENABLED : MF_GRAYED);
+    EnableMenuItem(bar, IdStateLoad, state.game && state.states_last ? MF_ENABLED : MF_GRAYED);
+    EnableMenuItem(bar, IdStates, state.game ? MF_ENABLED : MF_GRAYED);
     CheckMenuItem(bar, IdPause, state.paused ? MF_CHECKED : MF_UNCHECKED);
     CheckMenuItem(bar, IdFullscreen, state.fullscreen ? MF_CHECKED : MF_UNCHECKED);
     CheckMenuItem(bar, IdNetwork, state.online ? MF_CHECKED : MF_UNCHECKED);
@@ -296,7 +338,10 @@ bool Perform(const char *name, const char *path)
         {"pause", IdPause}, {"reboot", IdReboot}, {"ctrl-alt-delete", IdCtrlAltDelete}, {"start-menu", IdStartMenu},
         {"report", IdReport}, {"scale1", IdScale1}, {"scale2", IdScale2}, {"scale3", IdScale3}, {"scale4", IdScale4},
         {"fullscreen", IdFullscreen}, {"drive-d", IdDriveD}, {"cdrom", IdCdromImage}, {"eject", IdEject},
-        {"network", IdNetwork}};
+        {"network", IdNetwork}, {"game-create", IdGameCreate}, {"state-save", IdStateSave}, {"state-load", IdStateLoad},
+        {"states", IdStates}};
+    // A game machine is named by its folder: the menu's items are numbered.
+    if (name && !strcmp(name, "game-launch") && path && *path) { Queue(Action::GameLaunch, 0, path); return true; }
     for (const auto &item : items)
         if (name && !strcmp(name, item.name)) return Command(item.id, path && *path ? path : nullptr);
     return false;

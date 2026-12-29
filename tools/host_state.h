@@ -30,7 +30,9 @@
 #include "../src/x86_app.h"
 #include "../src/x86_state.h"
 #include "../src/x86_state_fields.h"
+#ifndef _WIN32
 #include <execinfo.h>
+#endif
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
@@ -126,6 +128,7 @@ inline bool Layout()
 inline void ExitTrace()
 {
     if (!getenv("NEO98_STATE_EXIT_TRACE")) return;
+#ifndef _WIN32  // Windows has neither these signals nor backtrace.
     struct sigaction action = {};
     action.sa_handler = [](int number) {
         void *frames[48];
@@ -139,6 +142,7 @@ inline void ExitTrace()
     sigaction(SIGABRT, &action, nullptr);
     sigaction(SIGILL, &action, nullptr);
     sigaction(SIGTRAP, &action, nullptr);
+#endif
 }
 
 // One option of the command line. True when it was one of these.

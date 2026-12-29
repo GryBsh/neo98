@@ -17,6 +17,7 @@
 // settings.ini the program, its folder and arguments, view and drives
 // C-Schicht.host-lock the lock of the host that runs it (tools/host_single.h)
 // <Name>.app what the person double-clicks to start it
+// (<Name>.desktop on Linux, <Name>.cmd on Windows)
 // Each of its hard disks is the drive of the normal machine, read where it
 // lies, with a write layer above it: HostVolume::Layered of
 // tools/host_volume.h, one writable drive to Files::Store and to the DOS
@@ -78,6 +79,8 @@ inline std::string Leaf(const std::string &path)
 inline std::string Launcher(const std::string &folder) { return folder + "/" + Leaf(folder) +
 #ifdef __APPLE__
     ".app";
+#elif defined(_WIN32)
+    ".cmd";
 #else
     ".desktop";
 #endif
@@ -216,9 +219,17 @@ inline std::vector<Entry> List(const std::string &machine)
 }
 // The folder a start names: a folder with the settings of a game machine, or
 // the name of one of this machine's. Empty when there is none.
-inline std::string Resolve(const std::string &given, const std::string &machine)
+inline std::string Resolve(const std::string &named, const std::string &machine)
 {
     HostSettings::Settings settings;
+#ifdef _WIN32
+    // A folder comes with the backslashes of Windows from the launcher
+    // (LauncherScript) or a terminal; no name of a game machine has one.
+    std::string given = named;
+    std::replace(given.begin(), given.end(), '\\', '/');
+#else
+    const std::string &given = named;
+#endif
     if (given.find('/') != std::string::npos)
     {
         std::string folder = given;
@@ -436,6 +447,33 @@ inline std::string ShellQuoted(const std::string &text)
         out += c == '\'' ? std::string("'\\''") : std::string(1, c);
     return out + "'";
 }
+#ifdef _WIN32
+// A folder with everything in it, as `rm -rf` removes it elsewhere; a folder
+// that is not there counts as removed.
+inline bool RemoveFolder(const std::string &path)
+{
+    struct stat info;
+    if (lstat(path.c_str(), &info))
+        return errno == ENOENT;
+    if (!S_ISDIR(info.st_mode))
+    {
+        chmod(path.c_str(), 0644);
+        return !unlink(path.c_str());
+    }
+    std::vector<std::string> names;
+    if (DIR *handle = opendir(path.c_str()))
+    {
+        while (const dirent *item = readdir(handle))
+            if (strcmp(item->d_name, ".") && strcmp(item->d_name, ".."))
+                names.emplace_back(item->d_name);
+        closedir(handle);
+    }
+    bool removed = true;
+    for (const auto &name : names)
+        removed = RemoveFolder(path + "/" + name) && removed;
+    return !rmdir(path.c_str()) && removed;
+}
+#endif
 inline std::string XmlEscaped(const std::string &text)
 {
     std::string out;
@@ -459,6 +497,24 @@ inline bool WriteText(const std::string &path, const std::string &text, mode_t m
 // icon. A copy of the bundle elsewhere starts the same link, so it goes on
 // working when NEO98 moves and this one is written again. The icon is the
 // one of NEO98 until the game's own is known (LauncherIcon).
+#ifdef _WIN32
+// <Name>.cmd in the folder: a line of the command processor that starts
+// `executable` with this game machine and does not wait for it. Windows
+// gives no link to a program without a right the person may not have, so
+// the file names the host itself and is written again when NEO98 moves
+// (LauncherCurrent). A path with a percent sign has it doubled.
+inline std::string LauncherScript(const std::string &folder, const std::string &executable)
+{
+    const auto quoted = [](std::string text) {
+        std::string out = "\"";
+        for (char c : text)
+            out += c == '/' ? std::string("\\") : c == '%' ? std::string("%%") : std::string(1, c);
+        return out + "\"";
+    };
+    return "@echo off\r\nrem Neo98 game machine\r\nchcp 65001 >nul\r\nstart \"\" " + quoted(executable) + " --game-machine " +
+           quoted(folder) + "\r\n";
+}
+#endif
 inline std::string LauncherScript(const std::string &folder)
 {
     return "#!/bin/sh\n# Neo98 game machine\nexec " + ShellQuoted(LauncherProgram(folder)) +
@@ -466,7 +522,14 @@ inline std::string LauncherScript(const std::string &folder)
 }
 inline bool WriteLauncher(const std::string &folder, const std::string &executable)
 {
-#ifndef __APPLE__
+#ifdef _WIN32
+    FILE *file = fopen(Launcher(folder).c_str(), "wb");
+    if (!file)
+        return false;
+    const std::string text = LauncherScript(folder, executable);
+    const bool written = fwrite(text.data(), 1, text.size(), file) == text.size();
+    return !fclose(file) && written;
+#elif !defined(__APPLE__)
     const auto quote = [](const std::string &text) {
         std::string value = "\"";
         for (char c : text) { if (c == '\\' || c == '"' || c == '`' || c == '$') value += '\\'; value += c; if (c == '%') value += '%'; }
@@ -530,6 +593,17 @@ inline bool WriteLauncher(const std::string &folder, const std::string &executab
 inline bool LauncherCurrent(const std::string &folder, const std::string &executable)
 {
     std::string text;
+#ifdef _WIN32
+    if (FILE *file = fopen(Launcher(folder).c_str(), "rb"))
+    {
+        char block[4096];
+        size_t got;
+        while ((got = fread(block, 1, sizeof block, file)) > 0)
+            text.append(block, got);
+        fclose(file);
+    }
+    return text == LauncherScript(folder, executable);
+#else
     if (FILE *file = fopen((Launcher(folder) + "/Contents/MacOS/spielmaschine").c_str(), "r"))
     {
         char block[4096];
@@ -541,20 +615,31 @@ inline bool LauncherCurrent(const std::string &folder, const std::string &execut
     char target[PATH_MAX] = {};
     const ssize_t length = readlink(LauncherProgram(folder).c_str(), target, sizeof target - 1);
     return text == LauncherScript(folder) && length > 0 && executable == std::string(target, size_t(length));
+#endif
 }
 // The command line that starts the game machine of a folder: through the
 // link of its launcher, so the host is a program of that bundle; with the
 // host itself where the launcher is not there.
 inline std::vector<std::string> StartLine(const std::string &folder, const std::string &executable)
 {
+#ifdef _WIN32
+    // The launcher of Windows names the host itself.
+    return {executable, "--game-machine", folder};
+#else
     const std::string link = LauncherProgram(folder);
     return {LauncherCurrent(folder, executable) ? link : executable, "--game-machine", folder};
+#endif
 }
 
 // Runs a program of this Mac and waits for it; its exit code, -1 when it did
 // not start.
 inline int Run(const std::vector<std::string> &line)
 {
+#ifdef _WIN32
+    // The one program the hosts run is `rm -rf FOLDER`, which Windows has not.
+    if (line.size() == 3 && line[0] == "/bin/rm" && line[1] == "-rf")
+        return RemoveFolder(line[2]) ? 0 : 1;
+#endif
     std::vector<char *> arguments;
     for (const auto &word : line)
         arguments.push_back(const_cast<char *>(word.c_str()));
@@ -784,6 +869,19 @@ inline bool Spawn(std::vector<std::string> line, const std::vector<std::string> 
     for (auto &word : line)
         arguments.push_back(word.data());
     arguments.push_back(nullptr);
+#ifdef _WIN32
+    // Windows has no fork, and needs none here: a process that was started
+    // is nobody's child and goes on when this one ends. Its streams are the
+    // null device.
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    for (int stream = 0; stream < 3; ++stream)
+        posix_spawn_file_actions_addopen(&actions, stream, "/dev/null", O_RDWR, 0);
+    pid_t machine = 0;
+    const int error = posix_spawn(&machine, arguments[0], &actions, nullptr, arguments.data(), environment.data());
+    posix_spawn_file_actions_destroy(&actions);
+    return !error;
+#else
     // Twice removed, so this host never has to wait for it.
     const pid_t child = fork();
     if (child < 0)
@@ -809,6 +907,7 @@ inline bool Spawn(std::vector<std::string> line, const std::vector<std::string> 
     {
     }
     return WIFEXITED(status) && !WEXITSTATUS(status);
+#endif
 }
 // This process becomes that host: a start that was asked for a game machine
 // while no machine runs is the game machine from here on, and no normal

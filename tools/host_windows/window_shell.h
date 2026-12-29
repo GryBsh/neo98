@@ -8,6 +8,7 @@
 // The menu only queues requests, as the menu bars of the other hosts do
 // (tools/host_menu.h); the host takes them out of the queue in its loop.
 #pragma once
+#include <functional>
 #include <string>
 #include <vector>
 struct SDL_Window;
@@ -29,6 +30,11 @@ enum class Action
     EjectCdrom,    // Drives > Eject CD-ROM
     Network,       // Network > Internet connected
     Edit,          // Edit > Cut, Copy, Paste; value is the key the guest gets with Ctrl
+    GameCreate,    // File > Open as game machine...; path set ("FILE|NAME" from a script: made, not started)
+    GameLaunch,    // File > Game machines > a game machine; path is its folder
+    StateSave,     // Machine > Save state; path: a name, empty for a quick save
+    StateLoad,     // Machine > Load latest state; path: the id of a state, empty for the last
+    StateList,     // Machine > States...: the window with all states (tools/host_state_window.h)
 };
 struct Request
 {
@@ -44,10 +50,22 @@ struct State
     std::string cdrom;   // host path behind the CD-ROM drive, empty without one
     char cdrom_letter = 0;
     std::string drive_d; // host path behind D:, empty without one
+    // A game machine (tools/host_game_machine.h): it has the saved states.
+    bool game = false;
+    bool states_save = false, states_last = false; // a state can be saved now; there is one to load
+    // The game machines of the machine for File > Game machines.
+    struct Game
+    {
+        std::string name, folder;
+        bool running = false;
+        bool operator==(const Game &other) const { return name == other.name && folder == other.folder && running == other.running; }
+    };
+    std::vector<Game> games;
     bool operator==(const State &other) const
     {
         return scale == other.scale && fullscreen == other.fullscreen && paused == other.paused && online == other.online &&
-               cdrom == other.cdrom && cdrom_letter == other.cdrom_letter && drive_d == other.drive_d;
+               cdrom == other.cdrom && cdrom_letter == other.cdrom_letter && drive_d == other.drive_d && game == other.game &&
+               states_save == other.states_save && states_last == other.states_last && games == other.games;
     }
 };
 // The program has no console of its own (-mwindows). Started from a terminal
@@ -59,6 +77,9 @@ void Failure(const char *message);
 // Gives the window its menu bar; false where the window is not a Win32 one
 // (SDL's dummy driver), which leaves the host without a menu.
 bool Attach(SDL_Window *window);
+// The HWND of the host's window, for a window of the host that belongs to it
+// (tools/host_windows/state_window.cpp); null without one.
+void *Handle();
 // Full screen shows the guest alone.
 void ShowMenu(bool show);
 // A window of its own over the picture, for a renderer that shows its
@@ -71,6 +92,10 @@ bool GpuSurface(void *&module, void *&child);
 // that of the picture in pixels.
 void GpuShow(bool show, int &width, int &height);
 void Update(const State &state);
+// Called when the person opens the menu bar, before it shows: the host
+// brings up to date what it does not follow all the time (the list of the
+// game machines) and calls Update.
+void BeforeMenu(std::function<void()> refresh);
 // The next queued request, oldest first.
 bool Next(Request &request);
 // The clipboard of Windows, for the bridge to the one of the guest

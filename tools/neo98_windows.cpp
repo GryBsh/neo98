@@ -3,7 +3,12 @@
 // shows the guest's screen, with the keyboard, the mouse and the sound of the
 // PC. The machine around it is the one of the Linux hosts
 // (tools/linux_session.h); what the Linux window host has beyond that (GTK
-// menus, the seamless view, saved states, Kodi) has no counterpart here yet.
+// menus, the seamless view, Kodi) has no counterpart here yet. Game machines
+// and their saved states are those of the Linux host
+// (tools/host_game_machine.h, tools/host_states_linux.h), with a window of
+// the states from Win32 (tools/host_windows/state_window.cpp); the test
+// switches of saved states are here too (--state-save, --state-load, the
+// steps wstate=...; tools/host_state.h).
 // The host adapter reaches the runtime's host service methods, as
 // tools/neo98_linux.cpp does.
 #define SDL_MAIN_HANDLED
@@ -20,6 +25,9 @@
 #include "guest_screen_scale.h"
 #include "linux_session.h"
 #include "host_input_linux.h"
+#include "host_state.h"
+#include "host_game_machine_command_linux.h"
+#include "host_states_linux.h"
 #include "host_windows/window_shell.h"
 #include <algorithm>
 #include <map>
@@ -181,6 +189,89 @@ struct Sdl
     bool started = false;
     ~Sdl() { if (started) SDL_Quit(); }
 };
+// A game machine as the start names it, --game-machine NAME or FOLDER
+// (tools/host_game_machine.h). Its settings.ini says which program it runs
+// and which machine it was made from; the command line that follows from
+// that is the one of the Linux host (tools/host_settings_linux.h): the drives
+// of that machine below, a write layer of its own above each.
+struct GameMachine
+{
+    std::string folder;
+    HostSettings::Settings saved;
+    std::vector<std::string> arguments;
+    std::vector<char *> pointers;
+    bool Load(int &argc, char **&argv, LinuxHost::Options &options)
+    {
+        const auto drives = HostVolume::Scan(argc, argv);
+        for (int i = 1; i + 1 < argc; ++i)
+            if (!strcmp(argv[i], "--game-machine"))
+            {
+                folder = HostGameMachine::Resolve(argv[i + 1], drives.drive_c ? std::string(drives.drive_c) : LinuxHost::MachineFolder());
+                if (folder.empty()) { fprintf(stderr, "Game machine not found: %s\n", argv[i + 1]); return false; }
+            }
+        if (folder.empty()) return true;
+        HostSettings::FileOverride() = HostGameMachine::SettingsFile(folder);
+        if (!HostSettings::Load(saved) || !HostSettings::Ready(saved.game_source))
+        {
+            fprintf(stderr, "The Windows 98 installation for this game machine is missing.\n");
+            return false;
+        }
+        options.scale = saved.scale;
+        options.fullscreen = saved.fullscreen;
+        options.offline = !saved.online;
+        options.net_listen = saved.net_listen;
+        options.wheel_focus = saved.wheel_focus;
+        for (unsigned port = 0; port < 4; ++port)
+        {
+            const auto name = "NEO98_COM" + std::to_string(port + 1);
+            if (!getenv(name.c_str()) && !saved.com[port].empty()) setenv(name.c_str(), saved.com[port].c_str(), 1);
+        }
+        bool letters[26] = {}, scale_named = false, cd = false;
+        for (unsigned i = 0; i < drives.count; ++i) letters[drives.extra[i].letter - 'A'] = true;
+        for (int i = 0; i < argc; ++i)
+        {
+            arguments.emplace_back(argv[i]);
+            scale_named |= !strcmp(argv[i], "--scale");
+            cd |= !strcmp(argv[i], "--cdrom");
+        }
+        // The name was looked up in the machine folder; the --drive-c that
+        // follows is the write layer of the game machine.
+        for (size_t i = 1; i + 1 < arguments.size(); ++i)
+            if (arguments[i] == "--game-machine") arguments[i + 1] = folder;
+        setenv("NEO98_LOG_DIR", (folder + "/logs").c_str(), 1);
+        arguments.insert(arguments.end(), {"--system-tree", HostSettings::DriveC(saved.game_source), "--drive-c",
+                                           HostGameMachine::Layer(folder), "--exe", saved.game_program, "--printer-output",
+                                           HostSettings::MachinePrintDirectory(folder), "--crash-report-dir", folder + "/crash-reports"});
+        if (!saved.game_arguments.empty())
+            arguments.insert(arguments.end(), {"--command", "\"" + saved.game_program + "\" " + saved.game_arguments});
+        // The window has the size the person gave this game.
+        if (!scale_named) arguments.insert(arguments.end(), {"--scale", std::to_string(saved.scale)});
+        for (char letter = 'D'; letter <= 'Z'; ++letter)
+            if (!saved.drives[letter - 'A'].empty() && !letters[letter - 'A'])
+            {
+                arguments.insert(arguments.end(), {"--drive", std::string(1, letter) + "=" + HostGameMachine::DriveLayer(folder, letter),
+                                                   "--drive-below", std::string(1, letter) + "=" + saved.drives[letter - 'A']});
+                letters[letter - 'A'] = true;
+            }
+        // A CD-ROM of the command line comes before the kept one.
+        if (!cd && !saved.cdrom.empty() && !letters[4])
+            arguments.insert(arguments.end(), {"--cdrom", "E=" + saved.cdrom});
+        if (!HostGameMachine::LauncherCurrent(folder, HostSettings::Executable()))
+            HostGameMachine::WriteLauncher(folder, HostSettings::Executable());
+        for (auto &argument : arguments) pointers.push_back(argument.data());
+        argc = int(pointers.size());
+        pointers.push_back(nullptr);
+        argv = pointers.data();
+        return true;
+    }
+    // What the person changed of the view is the game's from then on.
+    void Keep(unsigned scale, bool fullscreen, bool online)
+    {
+        if (folder.empty() || (saved.scale == int(scale) && saved.fullscreen == fullscreen && saved.online == online)) return;
+        saved.scale = int(scale); saved.fullscreen = fullscreen; saved.online = online;
+        if (!HostSettings::Save(saved)) fprintf(stderr, "Could not save settings: %s\n", HostSettings::File().c_str());
+    }
+};
 // The program again with other arguments, for the restart of Windows. There
 // is no exec that keeps the process: the next machine is a child, and this
 // process ends with what it returns.
@@ -206,11 +297,21 @@ int main(int argc, char **argv)
 {
     WindowShell::Console();
     setvbuf(stdout, nullptr, _IONBF, 0);
+    // The game machines and their states from the command line, as in the
+    // other hosts; no machine runs for these.
+    if (const int code = LinuxHost::GameMachineCommand(argc, argv); code >= 0) return code;
+    if (const int code = LinuxHost::GameMachineStateCommand(argc, argv); code >= 0) return code;
     LinuxHost::Options options;
+    // The command line as it was given: a restart starts from it again.
+    const int given_argc = argc;
+    char **const given_argv = argv;
+    static GameMachine game;
+    if (!game.Load(argc, argv, options)) return 2;
+    if (!game.folder.empty()) HostSettings::RedirectLog();
     if (!LinuxHost::Parse(argc, argv, options)) { LinuxHost::Help(true); return 2; }
     if (options.help) { LinuxHost::Help(true); return 0; }
-    if (!options.state_save.empty() || !options.state_load.empty() || !options.load_state.empty() || !options.game_machine.empty())
-    { fprintf(stderr, "Saved states and game machines are not available on Windows yet.\n"); return 2; }
+    HostState::save_path = options.state_save;
+    HostState::load_path = options.state_load;
     // A file of the PC to open is named in full and with '/': a machine that
     // is already running takes it over, and tells it by that from a path of
     // Windows 98.
@@ -262,10 +363,12 @@ int main(int argc, char **argv)
             return 1;
         }
     }
-    // MS-DOS mode is a machine that ends with its program.
-    DosVm::EndWithProgram(X86::Application::DosModeBoot());
+    // MS-DOS mode is a machine that ends with its program, and so is a game
+    // machine.
+    DosVm::EndWithProgram(!game.folder.empty() || X86::Application::DosModeBoot());
     static LinuxHost::Session session(argc, argv, options);
     struct SessionCleanup { ~SessionCleanup() { session.Stop(); } } session_cleanup;
+    LinuxHost::States states(game.folder);
     static SessionEnd session_end;
     X86::Application::SetSessionEndHook(&session_end, EndSession);
     static HostAudio::Device audio;
@@ -274,13 +377,48 @@ int main(int argc, char **argv)
     X86::Application::SetGpuBackend(gpu_backend);
     const auto mounted = HostVolume::Scan(argc, argv);
     if (mounted.drive_c) printf("NEO98 HOST drive C: %s\n", mounted.drive_c);
-    if (!session.Start(true))
+    // The machine of a game machine's state, or of --state-load FILE
+    // (tools/host_state.h), in the place of the started program.
+    if (!session.Start(true, [&] { return states.Prepare(options.load_state); },
+                       [&](X86::Application &app, const unsigned short *clock) {
+                           if (const int made = states.BeforeStart(app, clock)) return made;
+                           return HostState::LoadMachine(app) ? 1 : 0;
+                       }))
     {
+        if (states.LoadRefused())
+        {
+            // The files are those of the state and its machine could not be
+            // built: the game starts over on them, as in the other hosts. No
+            // destructor may see the half-loaded machine.
+            std::vector<std::string> arguments;
+            for (int i = 0; i < given_argc; ++i)
+            {
+                if (!strcmp(given_argv[i], "--load-state") && i + 1 < given_argc) { ++i; continue; }
+                arguments.emplace_back(given_argv[i]);
+            }
+            printf("NEO98 HOST restart reason=state not loaded\n");
+            fflush(stdout);
+            fflush(stderr);
+            // The lock of the drive goes to the new process, which this one
+            // only waits for.
+            while (!HostSingle::HeldLocks().empty()) HostSingle::Release(HostSingle::HeldLocks().front().base);
+            _exit(StartAgain(arguments));
+        }
         if (!session.forwarded) WindowShell::Failure("Neo98 could not start. Start neo98-host.exe from a terminal to read why.");
         return session.forwarded ? 0 : 1;
     }
     const bool windows_start = options.command.empty() && !strcasecmp(options.exe.c_str(), "C:\\WINDOWS\\EXPLORER.EXE");
-    if (windows_start && !X86::Application::DosModeBoot()) session.app->PlayStartupSound();
+    // A machine out of a saved state has no sound of the start.
+    if (windows_start && !states.Rebuilt() && !HostState::loaded && !X86::Application::DosModeBoot()) session.app->PlayStartupSound();
+    // A game starts in the folder its settings name, or in its own.
+    if (!game.folder.empty() && !states.Rebuilt() && !HostState::loaded && options.directory.empty())
+    {
+        std::string directory = game.saved.game_directory;
+        if (const auto slash = options.exe.rfind('\\'); directory.empty() && slash != std::string::npos && SystemTreeHost::GuestPath(options.exe.c_str()))
+            directory = options.exe.substr(0, slash == 2 ? 3 : slash);
+        if (!directory.empty() && session.app->files.SetDirectory(directory.c_str()))
+            fprintf(stderr, "Could not open guest working directory: %s\n", directory.c_str());
+    }
 
     int width = 0, height = 0;
     User::PixelsSize(width, height);
@@ -463,7 +601,14 @@ int main(int argc, char **argv)
     const unsigned char *last_console = nullptr;
     bool running = true, expired = false, reboot = false, exitwindows_reboot = false, dos_mode_next = false;
     bool texture_dirty = true, paused = false, online = !options.offline;
+    // `paused`: the machine stands. `user_paused`: the person, a script or a
+    // loaded state asked for that; while a state is saved or its list is open
+    // the two differ. `standing`: after a load, until a key or a click.
+    bool user_paused = false, standing = false;
+    std::string state_restart;
+    auto next_state_menu = start;
     WindowShell::State shell_state;
+    shell_state.game = !game.folder.empty();
     // NEO98_HOST_INPUT="seconds:action=value;...": the input script of the
     // other hosts (tools/host_input_linux.h), by which the host tests press
     // keys, click and take pictures. The steps of a host that this one has
@@ -489,13 +634,61 @@ int main(int argc, char **argv)
         if (!value) release_input();
         X86::Application::HostActivation(value);
     };
+    // The whole machine stands: its clock and its sound too
+    // (X86::Application::PauseMachine), as a saved state asks of its host.
+    auto pause_machine = [&](bool value) {
+        if (paused == value) return;
+        paused = value;
+        if (paused) release_input();
+        X86::Application::HostActivation(!paused);
+        X86::Application::PauseMachine(paused);
+#ifdef NEO98_WITH_DOSBOX
+        // The DOS machines run on threads of their own.
+        HostDosVm::Pause(paused);
+#endif
+        texture_dirty = true;
+    };
+    auto set_pause = [&](bool value) {
+        user_paused = value;
+        if (!value) standing = false;
+        pause_machine(value);
+    };
+    states.Attach(*session.app, [&](bool value, const char *) { pause_machine(value || user_paused || states.ListOpen()); },
+                  [&](const std::string &id) { state_restart = id; reboot = true; running = false; });
+    states.stand = [&] { set_pause(true); standing = true; };
+    // After a load the machine stands until the person goes on: any key or a
+    // click, or Pause in the menu.
+    auto state_go_on = [&] {
+        if (!standing || !paused || states.ListOpen()) return false;
+        set_pause(false);
+        return true;
+    };
+    // A machine out of --state-load stands paused until a step or the menu
+    // lets it go on, as in the other hosts (tools/host_state.h).
+    if (HostState::loaded) { set_pause(true); standing = true; }
     LinuxHost::machine_step = [&](const std::string &action, const std::string &value) {
         // pause=1 stops the whole machine as the menu does, pause=0 lets it
-        // go on. Saved states and touch are not in this host.
-        if (action == "pause") { if (paused != (atoi(value.c_str()) != 0)) WindowShell::Perform("pause"); }
+        // go on. Touch is not in this host.
+        if (action == "pause") set_pause(atoi(value.c_str()) != 0);
+        else if (action == "wstate")
+            HostState::Step(*session.app, value, [&](bool on, const char *) { set_pause(on); }, paused,
+                            [&] { session.app->Pump(8); });
+        else if (action == "state")
+        {
+            // state=save[:NAME], state=quick, state=load:ID,
+            // state=loadname:NAME, state=last: what the items of Machine do
+            // in a game machine, as in the Linux host.
+            const auto colon = value.find(':');
+            const std::string what = value.substr(0, colon), argument = colon == std::string::npos ? "" : value.substr(colon + 1);
+            if (what == "save") states.Save(argument, {}, "manual");
+            else if (what == "quick") states.Save("");
+            else if (what == "load") states.Load(argument);
+            else if (what == "loadname") states.Load(states.IdByName(argument));
+            else if (what == "last") states.Load("");
+        }
         else fprintf(stderr, "Unknown Windows test input: %s\n", action.c_str());
     };
-    LinuxHost::hold_steps = [&] { return !running; };
+    LinuxHost::hold_steps = [&] { return !running || states.NeedsRun(); };
     // The steps of the Linux host (tools/neo98_linux.cpp) that need the
     // window. motion=x,y is the hand on the mouse at a point of the window.
     // Its distance runs from the point where the guest's pointer was last
@@ -513,6 +706,14 @@ int main(int argc, char **argv)
             float canvas_x = 0, canvas_y = 0;
             SDL_RenderWindowToLogical(renderer.get(), at_x, at_y, &canvas_x, &canvas_y);
             if (!paused && !mouse_hold.released) deliver_motion(int(canvas_x), int(canvas_y), distance_x, distance_y);
+            return true;
+        }
+        if (action == "state-window")
+        {
+            // The window of the states, driven as the Mac host's is
+            // (tools/host_state_window.h); "open" opens it as the menu does.
+            const bool okay = value == "open" ? (states.Open(), states.ListOpen()) : HostStateWindow::Perform(value);
+            printf("NEO98 HOST state-window %s %s\n", value.c_str(), okay ? "ok" : "refused");
             return true;
         }
         if (action == "windows")
@@ -595,6 +796,15 @@ int main(int argc, char **argv)
             }
         return false;
     };
+    // The game machines of this machine, for the menu File: read when the
+    // person opens the menu bar.
+    WindowShell::BeforeMenu([&] {
+        const std::string machine = game.folder.empty() ? roots['C'] : game.saved.game_source;
+        shell_state.games.clear();
+        for (const auto &entry : HostGameMachine::List(machine)) shell_state.games.push_back({entry.name, entry.folder, entry.running});
+        WindowShell::Update(shell_state);
+    });
+    struct MenuEnd { ~MenuEnd() { WindowShell::BeforeMenu(nullptr); } } menu_end;
     auto next_handoff = start;
     if (!options.open_host.empty() && options.program_action.empty())
         WindowShell::Post({WindowShell::Action::Open, 0, options.open_host});
@@ -656,6 +866,11 @@ int main(int argc, char **argv)
                 texture_dirty = true;
             else if (event.type == SDL_KEYDOWN && event.key.keysym.sym == SDLK_F11 && !event.key.repeat)
                 set_fullscreen(!fullscreen);
+            // The first key or click after a load only lets the machine go on.
+            else if (event.type == SDL_MOUSEBUTTONDOWN && state_go_on()) continue;
+            else if (event.type == SDL_KEYDOWN && !event.key.repeat && !(event.key.keysym.mod & KMOD_CTRL) &&
+                     !(event.key.keysym.scancode >= SDL_SCANCODE_LCTRL && event.key.keysym.scancode <= SDL_SCANCODE_RGUI) && state_go_on())
+                continue;
             else if (event.type == SDL_KEYDOWN || event.type == SDL_KEYUP)
             {
                 const auto mods = event.key.keysym.mod;
@@ -877,16 +1092,48 @@ int main(int argc, char **argv)
                 session.app->RawKey(0x2e, 0, true, 0x53, true); session.app->RawKey(0x2e, 0, false, 0x53, true);
                 session.app->KeyboardModifiers(0);
             }
-            else if (request.action == Action::Pause)
+            else if (request.action == Action::Pause) set_pause(!user_paused);
+            else if (request.action == Action::StateSave) states.Save(request.path);
+            else if (request.action == Action::StateLoad) states.Load(request.path);
+            else if (request.action == Action::StateList) states.Open();
+            else if (request.action == Action::GameLaunch)
             {
-                paused = !paused;
-                if (paused) release_input();
-                X86::Application::HostActivation(!paused);
-#ifdef NEO98_WITH_DOSBOX
-                // The DOS machines run on threads of their own.
-                HostDosVm::Pause(paused);
-#endif
-                texture_dirty = true;
+                const auto folder = HostGameMachine::Resolve(request.path, roots['C']);
+                if (folder.empty() || !HostGameMachine::Spawn({HostSettings::Executable(), "--game-machine", folder}, {}))
+                    WindowShell::Notice("Game machine", "Could not start the game machine.");
+            }
+            else if (request.action == Action::GameCreate)
+            {
+                if (!game.folder.empty()) { WindowShell::Notice("Game machine", "Create game machines from the main machine."); continue; }
+                // "FILE|NAME" comes from a script: the game machine is made
+                // under that name and not started.
+                HostGameMachine::Request make;
+                std::string path = request.path;
+                const auto separator = path.find('|');
+                const bool scripted = separator != std::string::npos;
+                if (scripted) { make.name = path.substr(separator + 1); path.resize(separator); }
+                make.machine = HostSettings::DriveC(LinuxHost::MachineFolder()) == LinuxHost::RealPath(roots['C'])
+                                   ? LinuxHost::MachineFolder() : roots['C'];
+                const bool guest_path = SystemTreeHost::GuestPath(path.c_str());
+                make.program = guest_path ? path : GuestPath(path, roots);
+                if (make.program.empty()) map_host_file(path, make.program);
+                if (!guest_path) make.program_file = path;
+                make.source.scale = int(scale);
+                make.source.online = online;
+                make.source.net_listen = options.net_listen;
+                for (const auto &root : roots)
+                    if (root.first > 'C' && Volume::Type(root.first) != Volume::Cdrom) make.source.drives[root.first - 'A'] = root.second;
+                Registry::Flush();
+                HostGameMachine::Result result;
+                if (!HostGameMachine::Create(make, HostSettings::Executable(), result))
+                    WindowShell::Notice("Game machine", result.error.c_str());
+                else if (scripted)
+                    printf("NEO98 HOST game machine created name=%s program=%s folder=%s\n", result.name.c_str(), make.program.c_str(),
+                           result.folder.c_str());
+                else if (!HostGameMachine::Spawn({HostSettings::Executable(), "--game-machine", result.folder}, {}))
+                    WindowShell::Notice("Game machine", "The game machine was created but could not be started.");
+                else
+                    fprintf(stderr, "NEO98 game machine created name=%s folder=%s\n", result.name.c_str(), result.folder.c_str());
             }
             else if (request.action == Action::Fullscreen) set_fullscreen(!fullscreen);
             else if (request.action == Action::Scale) set_scale(unsigned(request.value));
@@ -915,9 +1162,21 @@ int main(int argc, char **argv)
             }
         }
         shell_state.scale = scale; shell_state.fullscreen = fullscreen; shell_state.paused = paused; shell_state.online = online;
+        if (const auto now = std::chrono::steady_clock::now(); shell_state.game && now >= next_state_menu)
+        {
+            shell_state.states_save = states.Blocked().empty();
+            shell_state.states_last = !states.NeedsRun() && !states.Last().empty();
+            next_state_menu = now + std::chrono::milliseconds(250);
+        }
         WindowShell::Update(shell_state);
 
-        if (!paused) session.app->Pump(8);
+        // A state that waits for the current call lets a paused machine run
+        // on until its threads stand well (tools/host_states_linux.h); the
+        // list of the states holds the machine while it is open.
+        pause_machine(states.HoldUi() || (!states.NeedsRun() && (user_paused || states.ListOpen())));
+        if (!states.HoldUi() && (states.NeedsRun() || (!user_paused && !states.ListOpen()))) session.app->Pump(8);
+        HostState::ProbeTurn(*session.app);
+        states.Poll();
         // The script looks at the guest right after its turn, as in the Linux
         // host: a thread that wakes at regular times (the multimedia timer's,
         // every 20 ms once a sound has played) has just run then and sleeps.
@@ -1023,11 +1282,20 @@ int main(int argc, char **argv)
         // milliseconds to each frame of a busy game.
         if (paused || !session.app->SystemRunnable()) SDL_Delay(1);
     }
+    HostState::ProbeReport();
+    if (paused) pause_machine(false);
+    game.Keep(scale, fullscreen, online);
     if (expired || !options.quiet) session.Describe();
     if (session.app->Status() == X86::Application::Exited || session.app->Status() == X86::Application::Failed)
+    {
         printf("NEO98 HOST %s code=%u calls=%u error=%s\n",
                session.app->Status() == X86::Application::Exited ? "exited" : "failed", session.app->ExitCode(),
                session.app->ApiCalls(), session.app->Error() ? session.app->Error() : "(null)");
+        // A game machine ends with its game, as in the other hosts.
+        if (!game.folder.empty() && session.Finished())
+            printf("NEO98 HOST game machine ends (%s)\n",
+                   session.app->Status() == X86::Application::Exited ? "the game has ended" : "the game failed");
+    }
     // MS-DOS mode ends with its program: Windows boots again.
     if (X86::Application::DosModeBoot() && !reboot && !interrupted && !expired && running &&
         (session.app->Status() == X86::Application::Exited || session.app->Status() == X86::Application::Failed))
@@ -1039,10 +1307,15 @@ int main(int argc, char **argv)
     if (session.app->Status() == X86::Application::Failed) fprintf(stderr, "%s\n", session.app->Error());
     if (reboot)
     {
+        // From the command line as it was given: a game machine adds its
+        // own part to it again.
+        argc = given_argc;
+        argv = given_argv;
         std::vector<std::string> arguments;
         for (int i = 0; i < argc; ++i)
         {
-            if ((!strcmp(argv[i], "--scale") || !strcmp(argv[i], "--open-host")) && i + 1 < argc) { ++i; continue; }
+            if ((!strcmp(argv[i], "--scale") || !strcmp(argv[i], "--open-host") || !strcmp(argv[i], "--load-state")) && i + 1 < argc)
+            { ++i; continue; }
             if (!strcmp(argv[i], "--fullscreen") || !strcmp(argv[i], "--no-fullscreen") ||
                 !strcmp(argv[i], "--online") || !strcmp(argv[i], "--offline")) continue;
             // What the menu put into a drive replaces what the start named.
@@ -1067,7 +1340,9 @@ int main(int argc, char **argv)
         arguments.emplace_back(online ? "--online" : "--offline");
         arguments.emplace_back("--scale");
         arguments.emplace_back(std::to_string(scale));
-        printf("NEO98 HOST restart reason=%s\n", exitwindows_reboot ? "exitwindows" : X86::Application::DosModeBoot() ? "ms-dos mode" : "menu");
+        if (!state_restart.empty()) { arguments.emplace_back("--load-state"); arguments.push_back(state_restart); }
+        printf("NEO98 HOST restart reason=%s\n", !state_restart.empty() ? "load state" : getenv("NEO98_LINUX_STATE_ERROR") ? "state not loaded"
+                                                 : exitwindows_reboot ? "exitwindows" : X86::Application::DosModeBoot() ? "ms-dos mode" : "menu");
         fflush(stdout);
         // The new image starts from the drive and the registry's journal:
         // what Windows wrote goes there first.

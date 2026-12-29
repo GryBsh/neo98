@@ -346,14 +346,16 @@ def beside(binary, files):
 def build_windows_host(name, replaced, sanitized):
     """The window host of Windows, tools/neo98_windows.cpp: the runtime of
     build_fast with SDL2 and the Win32 part of the window
-    (tools/host_windows/window_shell.cpp), which is compiled without the
+    (tools/host_windows/window_shell.cpp, and the window of the saved states,
+    tools/host_windows/state_window.cpp), which is compiled without the
     POSIX layer. docs/WINDOWS-HOST.md."""
     host_layer_config()
     if sanitized:
         raise RuntimeError('The Windows host has no sanitizer build')
     from native_build import compile_objects
     cflags, library, runtime = windows_sdl()
-    libraries = [str(library), '-mwindows', '-lole32', '-luuid']
+    # zlib packs the machine of a saved state (tools/host_savestate.h).
+    libraries = [str(library), '-mwindows', '-lole32', '-luuid', '-lgdiplus', '-lz']
     # As on Linux: Vulkan unless NEO98_WITH_VULKAN=0 (--gpu none).
     with_vulkan = os.environ.get('NEO98_WITH_VULKAN', '1') == '1'
     if with_vulkan:
@@ -369,7 +371,7 @@ def build_windows_host(name, replaced, sanitized):
         cflags = [*cflags, '-DNEO98_WITH_VULKAN']
         libraries.append(str(loader))
         runtime = [*runtime, shaderc]
-    shell = compile_objects(ROOT, [ROOT / 'tools/host_windows/window_shell.cpp'],
+    shell = compile_objects(ROOT, [ROOT / 'tools/host_windows/window_shell.cpp', ROOT / 'tools/host_windows/state_window.cpp'],
                             ['-std=c++17', '-O2', '-g', '-D_WIN32_WINNT=0x0A00', '--no-default-config', *cflags],
                             neo98.tool_environment(), ROOT / 'build/native-app/object-cache-fast')
     # MS-DOS programs, as in the Linux host: the provider is linked in, and
@@ -474,6 +476,7 @@ def cached_runner(binary, flags, compile_flags, source, inputs, link_flags, env,
     files = [runner, *inputs, *[Path(i) for i in link_flags if Path(i).is_file()]]
     files += [Path(__file__), ROOT / 'tools/native_build.py',
               ROOT / 'tools/state_layout.py', ROOT / 'tools/state_layout_elf.py',
+              ROOT / 'tools/state_layout_coff.py',
               ROOT / 'tools/state_frames.py',
               *sorted((ROOT / 'src/state_rules').glob('*')),
               *sorted(Path(env.get('NEO98_STATE_RULES') or ROOT / 'src/state_rules').glob('*'))]
@@ -826,6 +829,9 @@ if windows_x64():
     WINDOWS_FLAGS = [*HOST_LAYER_FLAGS, '-Itools/host_windows/posix']
     FLAGS = [flag for flag in FLAGS if not flag.startswith('-fsanitize')] + WINDOWS_FLAGS
     FAST_FLAGS += WINDOWS_FLAGS
+    # As on Linux x86-64 below: the chain of a waiting thread follows the
+    # frame pointers of its host stack, which x86-64 drops at -O2.
+    FAST_FLAGS += ['-fno-omit-frame-pointer', '-mno-omit-leaf-frame-pointer']
 if native_x64():
     FLAGS += ['-DNEO98_NO_UNICORN']
     FAST_FLAGS += ['-DNEO98_NO_UNICORN']
@@ -848,8 +854,13 @@ if native_x64():
     # The globals then retain the objects described by their DWARF types.
     STATE_FLAGS = ['-fstandalone-debug', '--neo98-state-layout']
 if windows_x64():
-    # The Windows host keeps no saved states, so it needs no layout table.
-    STATE_FLAGS = []
+    # As on Linux, with the clang of MSYS2, which takes the pass out by name.
+    # DWARF 5: a variable without a linkage name is found through its entry
+    # in .debug_addr (tools/state_layout_coff.py).
+    STATE_FLAGS = ['-gdwarf-5', '-fstandalone-debug', *STATE_FLAGS]
+    # What the table reads besides the objects: the identity of the link and
+    # the linker's map, which lld writes beside the program by default.
+    STATE_LINK_FLAGS = ['-Wl,--build-id', '-Wl,-Xlink=-map']
 
 
 def state_layout(binary, cache_name='object-cache-fast'):
@@ -881,6 +892,8 @@ def state_guards(binary, env, frames=True, output=None):
     found = []
     # readelf, nm and objdump in English: a German locale writes "Build-ID".
     env = dict(env, LC_ALL='C')
+    if sys.platform == 'win32':
+        env['PYTHONUTF8'] = '1'     # the sources and rules, whatever the code page of this PC
     command = [sys.executable, str(ROOT / 'tools/state_layout.py'), '--binary', str(binary)]
     result = subprocess.run([*command, *(['--output', str(output)] if output else [])],
                             env=env, capture_output=True, text=True)
@@ -1002,6 +1015,12 @@ def build_fast(source, name, *, compile_flags=(), link_flags=(), extra_inputs=()
         release_dependencies(objects, out / 'object-cache-fast', binary)
     sidecars = ('.objects.json', '.layout') if source == 'neo98_linux.cpp' else (
         ('.objects.json',) if native_x64() else ())
+    # The Windows host keeps states as the Linux one does; its table also
+    # reads the map of the link.
+    windows_states = windows_x64() and source == 'neo98_windows.cpp'
+    if windows_states:
+        sidecars = ('.objects.json', '.map', '.layout')
+        link_flags = [*link_flags, *STATE_LINK_FLAGS]
     with cached_runner(binary, fast_flags, [*stamp_flags(fast_flags), *compile_flags],
                        source, [*metal, library, *extra_inputs],
                        [*map(str, objects), *link_flags, *engine_link_flags(library), *frameworks]
@@ -1011,7 +1030,7 @@ def build_fast(source, name, *, compile_flags=(), link_flags=(), extra_inputs=()
         engine_runtime(binary, library, temporary)
         if temporary is None:
             return binary
-        if native_x64():
+        if native_x64() or windows_states:
             records = []
             linked = {str(obj) for obj in objects}
             for entry in (out / 'object-cache-fast/entries').glob('*.json'):
@@ -1021,15 +1040,18 @@ def build_fast(source, name, *, compile_flags=(), link_flags=(), extra_inputs=()
             manifest = Path(str(temporary) + '.objects.json')
             manifest.write_text(json.dumps(records))
             layout = Path(str(temporary) + '.layout')
+            listing = temporary.with_suffix('.map')
             try:
-                found = state_guards(temporary, env, output=layout) if source == 'neo98_linux.cpp' else []
+                found = state_guards(temporary, env, output=layout) if source == 'neo98_linux.cpp' or windows_states else []
                 if layout.exists() and not found: retain_layout(layout)
                 put_program(temporary, binary)
                 os.replace(manifest, Path(str(binary) + '.objects.json'))
+                if windows_states: os.replace(listing, Path(str(binary) + '.map'))
                 if layout.exists() and not found: os.replace(layout, Path(str(binary) + '.layout'))
-                if source == 'neo98_linux.cpp': state_problems(binary, found)
+                if source == 'neo98_linux.cpp' or windows_states: state_problems(binary, found)
             finally:
                 temporary.unlink(missing_ok=True); manifest.unlink(missing_ok=True); layout.unlink(missing_ok=True)
+                if windows_states: listing.unlink(missing_ok=True)
         else:
             put_program(temporary, binary)
     return binary

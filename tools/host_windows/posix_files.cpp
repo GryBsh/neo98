@@ -499,7 +499,14 @@ int neo98_fstat(int fd, Stat *out)
 int neo98_posix_mkdir(const char *path, int)
 {
     if (!path || !*path) { errno = ENOENT; return -1; }
-    return CreateDirectoryW(WidePath(path).c_str(), nullptr) ? 0 : Fail();
+    const std::wstring wide = WidePath(path);
+    if (CreateDirectoryW(wide.c_str(), nullptr)) return 0;
+    // The root of a drive answers "access denied"; POSIX says of every
+    // directory that is there that it exists (mkdir -p goes on then).
+    const DWORD error = GetLastError(), found = GetFileAttributesW(wide.c_str());
+    if (error == ERROR_ACCESS_DENIED && found != INVALID_FILE_ATTRIBUTES && (found & FILE_ATTRIBUTE_DIRECTORY)) { errno = EEXIST; return -1; }
+    SetLastError(error);
+    return Fail();
 }
 long long neo98_posix_pread(int fd, void *buffer, size_t bytes, long long offset)
 {

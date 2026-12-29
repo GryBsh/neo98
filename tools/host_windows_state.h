@@ -40,6 +40,9 @@ inline std::string Engine()
     return "windows-" + std::to_string(MachineState::FormatVersion) +
 #ifdef __linux__
         "-linux-native"
+#elif defined(_WIN32)
+        // The contexts of the processors of the PC travel whole (tools/host_windows/direct_cpu.cpp, hv_cpu.cpp).
+        "-windows-native"
 #endif
         "-z" + std::to_string(Packing);
 }

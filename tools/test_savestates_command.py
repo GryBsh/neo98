@@ -8,7 +8,6 @@ load, rename and delete.
 """
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import os
 import re
@@ -36,6 +35,19 @@ def checksums(path):
         else:
             listing[name] = hashlib.sha256(entry.read_bytes()).hexdigest() + f' {entry.stat().st_mtime_ns}'
     return listing
+
+
+def hold(lock):
+    """The lock of a host that runs the game machine (tools/host_single.h)."""
+    if sys.platform != 'win32':
+        import fcntl
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return
+    # flock of the host there: one byte at the end of the range of a file
+    # (tools/host_windows/posix_files.cpp).
+    import msvcrt
+    lock.seek(0x7ffffffffffffffe)
+    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
 
 
 def states(text):
@@ -231,7 +243,7 @@ def run(out, build=True):
 
     # While the game machine runs its own host does this.
     with open(str(layer) + '.host-lock', 'a+') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        hold(lock)
         code, text = host('--game-machine-state-save', 'Zustandsspiel')
         check('saving from outside is refused while the game machine runs', code == 14 and 'running' in text)
         code, text = host('--game-machine-state-load', 'Zustandsspiel', '--state', first)

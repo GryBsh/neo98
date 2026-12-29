@@ -22,6 +22,8 @@ std::vector<Block> &Blocks();
 // and uses a part).
 void *Allocate(uint64_t bytes, void *reserved = nullptr, bool committed = true);
 bool Find(const void *host, uint64_t bytes, void *&handle, uint64_t &offset);
+// The bytes of the block that starts at `host`; 0 for anything else.
+uint64_t Bytes(const void *host);
 // False for memory that is no block of this kind.
 bool Free(void *host);
 }
