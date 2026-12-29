@@ -64,6 +64,8 @@
 
 namespace X86
 {
+// hv_cpu.cpp.
+bool WindowsHypervisorUsable();
 namespace
 {
 constexpr unsigned Page = 4096, Pages = 1u << 20;
@@ -1796,8 +1798,12 @@ struct Register
     {
         const char *wanted = getenv("NEO98_CPU");
         // native+hv: with the engine in the hypervisor for 16-bit code
-        // (hv_cpu.cpp) in the place of Unicorn.
-        if (!wanted || (strcmp(wanted, "native") && strcmp(wanted, "native+hv"))) return;
+        // (hv_cpu.cpp) in the place of Unicorn. auto, which is also what
+        // no value means: that where Windows has the hypervisor, and no
+        // engine of this file where not.
+        if (!wanted || !*wanted) wanted = "auto";
+        if (strcmp(wanted, "native") && strcmp(wanted, "native+hv") && (strcmp(wanted, "auto") || !WindowsHypervisorUsable()))
+            return;
         arena.Reserve();
         RegisterCpuBackend(CpuBackend::Native, MakeDirect, true);
     }

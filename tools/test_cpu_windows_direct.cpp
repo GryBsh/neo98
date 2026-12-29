@@ -524,6 +524,22 @@ void Segments()
     CHECK(Register(*cpu, Reg::Ds) == 0x10);
     delete cpu;
 }
+// A device that answers 41h and notes what is written to it.
+void DeviceBytes(void *context, unsigned address, unsigned char *data, unsigned size, bool write)
+{
+    auto &seen = *static_cast<Seen *>(context);
+    if (write)
+    {
+        unsigned value = 0;
+        memcpy(&value, data, size < 4 ? size : 4);
+        seen.port = address;
+        seen.port_value = value;
+        return;
+    }
+    const unsigned value = 0x41;
+    memset(data, 0, size);
+    memcpy(data, &value, size < 4 ? size : 4);
+}
 // 16-bit code of a 32-bit process runs on the second engine of the pair,
 // over the same bytes.
 void Pair()
@@ -567,24 +583,18 @@ void Pair()
     after.load_eax(Data + 0x44).jmp(Gates);
     OK(Go(*cpu, after));
     CHECK(Register(*cpu, Reg::Eax) == 0x3333);
+    // Memory of a device, which the direct engine cannot serve in place:
+    // the second engine runs the instruction, and the first goes on.
+    seen = {};
+    OK(cpu->MapDevice(0xa0000000, 0x10000, DeviceBytes, &seen));
+    Asm device;
+    device.load_eax(0xa0000010).raw({0x40}).store_eax(0xa0000014).raw({0x40}).jmp(Gates);
+    OK(Go(*cpu, device));
+    CHECK(Register(*cpu, Reg::Eax) == 0x43 && seen.port == 0xa0000014 && seen.port_value == 0x42 && seen.gates.size() == 1 &&
+          !(Register(*cpu, Reg::Eflags) & 0x100));
     delete cpu;
 }
 // What only the engine in the hypervisor does.
-void DeviceBytes(void *context, unsigned address, unsigned char *data, unsigned size, bool write)
-{
-    auto &seen = *static_cast<Seen *>(context);
-    if (write)
-    {
-        unsigned value = 0;
-        memcpy(&value, data, size < 4 ? size : 4);
-        seen.port = address;
-        seen.port_value = value;
-        return;
-    }
-    const unsigned value = 0x41;
-    memset(data, 0, size);
-    memcpy(data, &value, size < 4 ? size : 4);
-}
 void Hypervisor()
 {
     // 16-bit code in ring 3: memory through its data segment, INT 21h, the
@@ -753,11 +763,19 @@ int main()
     setvbuf(stdout, nullptr, _IONBF, 0);
     const char *engine = getenv("NEO98_CPU");
     hypervisor = engine && !strcmp(engine, "hv");
+    // native+hv: the direct engine, with the one in the hypervisor as the
+    // second engine of the pair.
+    const bool both = engine && !strcmp(engine, "native+hv");
     Cpu *probe = nullptr;
     if (ProcessCpuBackend() != CpuBackend::Native || CreateCpu(CpuBackend::Native, probe) != CpuError::Ok)
     {
         printf("CPU WINDOWS DIRECT: no engine (NEO98_CPU=native or hv on a Windows x64 host)\n");
         return hypervisor ? 77 : 1;
+    }
+    if (both && SegmentedCpuBackend() != CpuBackend::Segmented)
+    {
+        printf("CPU WINDOWS PAIR: no engine in the hypervisor\n");
+        return 77;
     }
     delete probe;
     Basics(false);
@@ -772,9 +790,9 @@ int main()
     if (hypervisor) Hypervisor();
     if (failures)
     {
-        printf("CPU WINDOWS %s FAILED: %u of %u checks\n", hypervisor ? "HYPERVISOR" : "DIRECT", failures, checks);
+        printf("CPU WINDOWS %s FAILED: %u of %u checks\n", hypervisor ? "HYPERVISOR" : both ? "PAIR" : "DIRECT", failures, checks);
         return 1;
     }
-    printf("CPU WINDOWS %s PASS checks=%u\n", hypervisor ? "HYPERVISOR" : "DIRECT", checks);
+    printf("CPU WINDOWS %s PASS checks=%u\n", hypervisor ? "HYPERVISOR" : both ? "PAIR" : "DIRECT", checks);
     return 0;
 }

@@ -83,8 +83,8 @@ def native_x64():
 
 
 def windows_x64():
-    """The Windows host: x86-64, built with clang of MSYS2 UCRT64, Unicorn as
-    its engine (docs/WINDOWS-HOST.md)."""
+    """The Windows host: x86-64, built with clang of MSYS2 UCRT64; its
+    engines are those of windows_engine (docs/WINDOWS-HOST.md)."""
     return sys.platform == 'win32' and platform.machine().lower() in ('amd64', 'x86_64')
 
 
@@ -93,13 +93,42 @@ def windows_x64():
 WINDOWS_PROCESSOR_ENGINES = ('native', 'hv', 'native+hv')
 
 
+def windows_hypervisor():
+    """Whether this Windows offers its hypervisor to a program: the feature
+    "Windows Hypervisor Platform" is turned on. The host asks the same way
+    (tools/host_windows/hv_cpu.cpp, WindowsHypervisorUsable)."""
+    if not windows_x64():
+        return False
+    import ctypes
+    try:
+        library = ctypes.WinDLL('WinHvPlatform.dll')
+        ctypes.WinDLL('WinHvEmulation.dll')
+    except OSError:
+        return False
+    answer = (ctypes.c_ubyte * 256)()
+    written = ctypes.c_uint32(0)
+    # WHvCapabilityCodeHypervisorPresent is 0; the answer is a BOOL.
+    return library.WHvGetCapability(0, answer, len(answer), ctypes.byref(written)) >= 0 and any(answer[:4])
+
+
+def windows_engine():
+    """The value of NEO98_CPU the Windows x64 host goes by: auto without
+    one, which is native+hv where Windows has the hypervisor and Unicorn
+    where not (docs/WINDOWS-HOST.md)."""
+    return os.environ.get('NEO98_CPU') or 'auto'
+
+
 def direct_cpu():
     """Whether guest code runs on the processor itself: always on Linux x64,
     on Windows x64 with NEO98_CPU=native (tools/host_windows/direct_cpu.cpp),
     hv (hv_cpu.cpp, in the hypervisor) or native+hv (both, the second for
-    16-bit code). The host then sees none of what the guest does between two
+    16-bit code), and with auto or no value where Windows has the
+    hypervisor. The host then sees none of what the guest does between two
     gates."""
-    return native_x64() or (windows_x64() and os.environ.get('NEO98_CPU') in WINDOWS_PROCESSOR_ENGINES)
+    if native_x64():
+        return True
+    wanted = windows_engine()
+    return windows_x64() and (wanted in WINDOWS_PROCESSOR_ENGINES or (wanted == 'auto' and windows_hypervisor()))
 
 
 def executable(name):
@@ -629,14 +658,14 @@ def test_engines():
     asks for it on Windows x64, Unicorn elsewhere. The names are values of
     NEO98_CPU (src/x86_cpu.cpp, ProcessCpuBackend)."""
     if direct_cpu():
-        return (os.environ['NEO98_CPU'],) if windows_x64() else ('native',)
+        return (windows_engine(),) if windows_x64() else ('native',)
     if sys.platform == 'darwin':
         return ('fex', 'unicorn')
     return ('unicorn',)
 
 
 # Every engine name a test accepts on its command line (--cpu, --engine).
-ENGINE_NAMES = ('fex', 'unicorn', 'native', 'hv', 'native+hv')
+ENGINE_NAMES = ('fex', 'unicorn', 'native', 'hv', 'native+hv', 'auto')
 
 
 def process_engine():

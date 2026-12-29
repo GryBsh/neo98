@@ -160,20 +160,27 @@ the clipboard go both ways.
 The runtime in `src` is the same as on the other hosts; the conditions
 that chose the hosted Linux path now choose it on Windows too.
 
-- **x86 code** runs in Unicorn (`src/x86_cpu_unicorn.cpp`), as on the Mac,
-  with the i386 code generator of Unicorn's TCG. The Linux host runs guest
-  code directly on the processor with Syscall User Dispatch, which Windows
-  has no counterpart of, so this host is slower than the Linux one.
+- **x86 code** runs on the processor of the PC where Windows has the
+  feature "Windows Hypervisor Platform" turned on: 32-bit code in the host
+  process ([Direct execution](#direct-execution)) and 16-bit code in a
+  virtual machine of Windows
+  ([Execution in the hypervisor](#execution-in-the-hypervisor)). The host
+  asks Windows when it starts. Where the feature is off, and with
+  `NEO98_CPU=unicorn` anywhere, all of it runs in Unicorn
+  (`src/x86_cpu_unicorn.cpp`), as on the Mac, with the i386 code generator
+  of Unicorn's TCG; the first start of the desktop then takes three times
+  as long. The Linux host runs guest code directly with Syscall User
+  Dispatch, which Windows has no counterpart of.
   One of Neo98's patches to Unicorn is for Windows alone
   (`tools/build_unicorn_host.py`, group `commit`): Unicorn commits its
   translation buffer piece by piece here and got the size of the last piece
   wrong, so the host ended with an access violation once a guest had filled
   the 64 MiB.
-- **x86 code on the processor itself** is a second engine, chosen with
-  `NEO98_CPU=native` and off without it: [Direct execution](#direct-execution).
-  A third one runs it in a virtual machine of Windows, chosen with
-  `NEO98_CPU=hv` or `NEO98_CPU=native+hv`:
-  [Execution in the hypervisor](#execution-in-the-hypervisor).
+- **`NEO98_CPU`** chooses the engines by hand: `unicorn`, `native` (the
+  direct engine with Unicorn for 16-bit code), `hv` (everything in the
+  virtual machine), `native+hv` (the two together) and `auto`, which is
+  `native+hv` where Windows has the feature and `unicorn` where not, and
+  what no value means.
 - **Threads of the guest** are fibers with an assembly switch of their own,
   `src/fiber_x86_64_windows.S`. It follows the Windows x64 calling
   convention and switches the stack bounds in the TIB, so that C++
@@ -224,8 +231,9 @@ that chose the hosted Linux path now choose it on Windows too.
 
 `NEO98_CPU=native` runs the 32-bit code of the guest on the processor of the
 PC itself instead of in Unicorn (`tools/host_windows/direct_cpu.cpp`, behind
-`X86::Cpu` like the direct engine of the Linux host). It is off without the
-variable. Of the 452 tests that need Windows 98, 367 pass on it in a pass
+`X86::Cpu` like the direct engine of the Linux host), with Unicorn for
+16-bit code; without a value the host uses this engine together with the
+one of the next section where it can. Of the 452 tests that need Windows 98, 367 pass on it in a pass
 with three at a time, against 366 on Unicorn; the tests that differ pass on
 both when they run alone. `neo98-cli.exe` has to be built again for it
 (`python neo98.py build-cli`): the tests use the one that is there.
@@ -253,6 +261,9 @@ both when they run alone. `neo98-cli.exe` has to be built again for it
   way to make segments. It stays in Unicorn, which shares the memory
   (`src/x86_cpu_dual.cpp`, the pair the Mac uses with FEXCore), so the
   Windows build keeps `libunicorn.dll`.
+- **Device memory**, the VGA window at A0000, cannot be served in place
+  either. The engine stops before such an instruction, and the pair runs
+  that one instruction on its second engine.
 
 What it brings on the PC of the port (Windows 11), each number the
 time until the taskbar exists or the guest's own clock:
@@ -280,8 +291,6 @@ Limits:
 - Windows keeps pages of its own at 7FFE0000 in every process. The guest
   sees those instead of its own; `OLE32.DLL` of Windows 98 ends on the
   first of them.
-- Guest code that reads or writes the memory of a device directly, a frame
-  buffer for one, stops with an error: no instruction is emulated yet.
 - No saved states, no 3DNow!.
 
 `NEO98_NATIVE_STATS=1` prints for each process how often the guest was
@@ -297,9 +306,13 @@ Windows Hypervisor Platform (`tools/host_windows/hv_cpu.cpp`, behind
 `X86::Cpu` as well). `NEO98_CPU=native+hv` runs 32-bit code on the direct
 engine above and only what that one cannot run in the virtual machine:
 16-bit code, the x86 module of the DOS process and the TrueType machine.
-Neither creates a Unicorn engine. Both are off without the variable, and
-both need the Windows feature "Windows Hypervisor Platform" turned on;
-without it the host says so and does not start a guest.
+Neither creates a Unicorn engine. Both need the Windows feature "Windows
+Hypervisor Platform" turned on; without it the host says so and does not
+start a guest.
+
+`NEO98_CPU=auto` is `native+hv` where Windows has that feature turned on
+and Unicorn where it has not: the host asks Windows when it starts. It is
+what the host does without a value.
 
 - **One virtual machine.** Windows lets one partition of a program map
   memory, and the runtime needs an address space for every process of the
@@ -341,13 +354,23 @@ than on the direct engine, by up to the factor of eight; the pair has the
 fast gates for 32-bit code and the processor for 16-bit code.
 
 What has run on it: the engine test (`python
-tools/test_cpu_windows_direct.py` runs it for both engines and skips this
-one where Windows has no hypervisor), the first logon, and the 67 tests
-with Windows 98 around 16-bit code, fonts and the MS-DOS window: 41 pass
-with `hv` and with `native+hv`, against 40 on Unicorn; the others need
-DOSBox or tools that are not here. The other tests with Windows 98 have
-not run on it. `NEO98_NATIVE_STATS=1` prints entries, gates, faults,
-cancelled runs and mapping calls for each processor.
+tools/test_cpu_windows_direct.py` runs it for the direct engine, for this
+one and for the pair of both, and skips the last two where Windows has no
+hypervisor), the first logon, and the 452 tests that need Windows 98, two
+at a time:
+
+| | Pass | Time of all tests |
+| --- | --- | --- |
+| Unicorn (three at a time) | 366 | 453 min |
+| `NEO98_CPU=native` (three at a time) | 367 | 403 min |
+| `NEO98_CPU=hv` | 369 | 298 min |
+| `NEO98_CPU=native+hv` | 370 | 297 min |
+
+No test fails on `hv` or `native+hv` that passes on Unicorn. A program
+that does nothing but call the runtime shows what the exits cost: 320,000
+calls take 144 ms on Unicorn and on the direct engine and 1168 ms with
+`hv`; the pair has the 144 ms. `NEO98_NATIVE_STATS=1` prints entries,
+gates, faults, cancelled runs and mapping calls for each processor.
 
 Limits: `CPUID` and `RDTSC` answer for the PC; no saved states; the
 partition takes guest physical addresses up to 128 TiB, and the host uses
@@ -486,13 +509,14 @@ of MSYS2 write a path, it is the file of the PC when there is one.
   its build folder, and setup runs from the command line. The setup
   toolkit is what a package would carry, but the host has no window yet
   that asks for the CD image and the key and starts setup with it.
-- **Speed.** Everything runs in Unicorn. The first start of the desktop
-  takes about half a minute on a current PC.
-  [Direct execution](#direct-execution) is the way out for 32-bit code
-  and [Execution in the hypervisor](#execution-in-the-hypervisor) for all
-  of it; neither is the default yet.
-- **Some of the tests.** Of the 452 tests that need Windows 98, 368 pass
-  here and 39 need tools that are not in this tree. A pass over all of
+- **Speed without the hypervisor.** Where the Windows feature "Windows
+  Hypervisor Platform" is off, everything runs in Unicorn, and the first
+  start of the desktop takes about half a minute on a current PC instead
+  of ten seconds.
+- **Some of the tests.** Of the 452 tests that need Windows 98, 370 pass
+  on the engines the host chooses by itself (`native+hv`, two at a time)
+  and 39 need tools that are not in this tree. The numbers from here on
+  are those of Unicorn, where 368 pass. A pass over all of
   them with three at a time gave 366 and one with four at a time 359:
   scripts with fixed times come late where Unicorn runs the guest and
   other tests have the processor. `test_wheel_host.py` passes alone (four

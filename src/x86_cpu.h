@@ -352,11 +352,12 @@ using CpuFactory = unsigned (*)(Cpu *&cpu);
 // flat_only: the engine runs flat 32-bit code above the first 64 KiB and
 // nothing else (the native engine of Windows).
 void RegisterCpuBackend(CpuBackend, CpuFactory, bool flat_only = false);
-// The engine of a new 32-bit Win32 process: FEXCore wherever a provider for it
+// The engine of a new 32-bit Win32 process: the native one wherever a
+// provider registered it (the Linux x64 host, and the Windows x64 host by
+// its own choice, tools/host_windows), FEXCore wherever a provider for it
 // is linked (the macOS host), Unicorn otherwise. NEO98_CPU=unicorn chooses
-// Unicorn anyway, NEO98_CPU=fex insists on FEXCore. Win16 always uses
-// Unicorn; the DOS process starts with None and gets Unicorn with its first
-// x86 module.
+// Unicorn anyway, NEO98_CPU=fex insists on FEXCore. Win16, and the DOS
+// process with its first x86 module, get the engine of SegmentedCpuBackend.
 CpuBackend ProcessCpuBackend();
 // The engine of everything that is no 32-bit Win32 process: a Win16 process,
 // the x86 module of the DOS process and the TrueType machine. They run

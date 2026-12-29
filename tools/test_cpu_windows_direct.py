@@ -56,8 +56,17 @@ def main():
     print('\n'.join(lines))
     if result.returncode == 77:
         print('CPU WINDOWS HYPERVISOR SKIP: this Windows offers no hypervisor')
-    elif result.returncode or not any('CPU WINDOWS HYPERVISOR PASS' in line for line in lines):
+        return
+    if result.returncode or not any('CPU WINDOWS HYPERVISOR PASS' in line for line in lines):
         sys.exit('CPU WINDOWS HYPERVISOR FAILED')
+    # And the two together: the direct engine with the one in the hypervisor
+    # as the second engine of the pair.
+    result = subprocess.run([str(binary)], cwd=ROOT, env=dict(env, NEO98_CPU='native+hv', PATH=path),
+                            capture_output=True, text=True, timeout=300)
+    lines = (result.stdout + result.stderr).splitlines()
+    print('\n'.join(lines))
+    if result.returncode or not any('CPU WINDOWS PAIR PASS' in line for line in lines):
+        sys.exit('CPU WINDOWS PAIR FAILED')
 
 if __name__ == '__main__':
     main()

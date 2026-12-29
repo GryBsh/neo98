@@ -629,7 +629,29 @@ class DualCpu final : public Cpu
             if (error)
                 return error;
         }
-        return Active().Run(begin, until, instructions);
+        unsigned error = Active().Run(begin, until, instructions);
+        // An access to device memory that the main engine cannot serve in
+        // place (CpuError::Device, the direct engine of the Windows host):
+        // the second engine runs that one instruction over the same bytes,
+        // and the main engine goes on behind it.
+        while (error == CpuError::Device && active == 0 && device_access)
+        {
+            if (!Second())
+                break;
+            Carry(1);
+            unsigned at = 0;
+            const unsigned synced = Sync();
+            engines[1]->Get(Reg::Eip, at);
+            const unsigned stepped = synced ? synced : engines[1]->Run(at, 0, 1);
+            Carry(0);
+            if (stepped != CpuError::Ok)
+                return stepped;
+            Main().Get(Reg::Eip, at);
+            if (instructions && !--instructions)
+                return CpuError::Ok;
+            error = Main().Run(at, until, instructions);
+        }
+        return error;
     }
     void Stop() override { Active().Stop(); }
     // The engine frame of the first engine (Cpu::DetachFrame). FEXCore keeps a

@@ -2,8 +2,9 @@
 // Guest code in a virtual machine of the Windows Hypervisor Platform, behind
 // X86::Cpu. Chosen with NEO98_CPU=hv for all code, or with
 // NEO98_CPU=native+hv for the code the direct engine cannot run (16-bit
-// code, the DOS module, the TrueType machine); without either the provider
-// does not register. The Windows feature "Windows Hypervisor Platform" has
+// code, the DOS module, the TrueType machine); NEO98_CPU=auto, which is
+// also what no value means, is native+hv where Windows has the hypervisor
+// and Unicorn where not. The Windows feature "Windows Hypervisor Platform" has
 // to be on.
 //
 // Windows lets one partition of a process map memory, so the host has one
@@ -55,6 +56,7 @@
 
 namespace X86
 {
+bool WindowsHypervisorUsable();
 namespace
 {
 constexpr unsigned Page = 4096, Pages = 1u << 20;
@@ -1527,8 +1529,12 @@ unsigned HvCpu::Run(unsigned begin, unsigned until, unsigned instructions)
             }
             if (InDevice(address))
             {
-                if (DeviceInstruction(exit)) continue;
-                return CpuError::Device;
+                if (!DeviceInstruction(exit)) return CpuError::Device;
+                // The registers are those the emulator left, the flag of
+                // this engine's single step among them.
+                if (!(guest_flags & 0x100)) state.regs[Reg::Eflags] &= ~0x100u;
+                ++count;
+                continue;
             }
             const unsigned type = exit.MemoryAccess.AccessInfo.AccessType;
             const bool fetch = type == WHvMemoryAccessExecute, write = type == WHvMemoryAccessWrite,
@@ -1660,10 +1666,18 @@ struct Register
     Register()
     {
         const char *wanted = getenv("NEO98_CPU");
-        if (wanted && !strcmp(wanted, "hv")) RegisterCpuBackend(CpuBackend::Native, MakeHv);
-        // Beside the direct engine, for what that one cannot run.
-        if (wanted && !strcmp(wanted, "native+hv")) RegisterCpuBackend(CpuBackend::Segmented, MakeHv);
+        if (!wanted || !*wanted) wanted = "auto";
+        if (!strcmp(wanted, "hv")) RegisterCpuBackend(CpuBackend::Native, MakeHv);
+        // Beside the direct engine, for what that one cannot run; with
+        // auto, and so without a value, only where Windows has the
+        // hypervisor.
+        if (!strcmp(wanted, "native+hv") || (!strcmp(wanted, "auto") && WindowsHypervisorUsable()))
+            RegisterCpuBackend(CpuBackend::Segmented, MakeHv);
     }
 } registration;
 } // namespace
+// Whether this Windows offers the hypervisor to the host: the libraries are
+// there and the feature is on. Asked before any engine exists, by the
+// registration of the direct engine too (NEO98_CPU=auto).
+bool WindowsHypervisorUsable() { return api.Load(); }
 } // namespace X86
