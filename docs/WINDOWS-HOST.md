@@ -367,13 +367,18 @@ that chose the hosted Linux path now choose it on Windows too.
   What the build changes for Windows alone is in
   `tools/build_dosbox_pure.py` and `tools/dosbox_pure_windows.h`; the files
   the other systems build from keep their text, because a saved state of a
-  DOS machine there depends on it. Two corrections are made that way. The
-  folder of a drive is handed to the core with backslashes: its list of a
-  folder splits a path at those alone, and a file a DOS program made in the
-  root of a drive stayed empty, since COMMAND.COM did not find the file it
-  had just made for a redirection. And a long-name call that fails records
-  its error with DOS, so that COMMAND.COM, which asks for it, goes on:
-  without that `copy` copied nothing and `dir` of one file listed nothing.
+  DOS machine there depends on it. One correction is made that way: the
+  folder of a drive is handed to the core with backslashes, since its list
+  of a folder splits a path at those alone, and a file a DOS program made
+  in the root of a drive stayed empty, because COMMAND.COM did not find the
+  file it had just made for a redirection. A second one was found here and
+  is in the file all systems build from (`tools/dosbox_pure_files.inc`): a
+  long-name call that fails records its error with DOS, so that
+  COMMAND.COM, which asks for it, goes on; without that `copy` copied
+  nothing and `dir` of one file listed nothing. It is code and no field of
+  a state, so the states saved before it load on every system
+  (`STATE_NEUTRAL` in `tools/build_dosbox_pure.py`,
+  `tools/test_dos_state_schema.py`).
   The command-line host has no DOS machine, as on Linux.
 - **Threads of the guest** are fibers with an assembly switch of their own,
   `src/fiber_x86_64_windows.S`. It follows the Windows x64 calling

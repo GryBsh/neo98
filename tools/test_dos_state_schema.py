@@ -84,6 +84,24 @@ class ArchiveIdentity(unittest.TestCase):
             with patch.dict(core.EXTRA, {'neo98_dynrec_unwind.h': helper}):
                 self.assertNotEqual(core.state_identity(), REVIEWED)
 
+    def test_the_reviewed_error_of_a_long_name_call_keeps_the_key(self):
+        # LfnFail records its error with DOS (core.STATE_NEUTRAL): code and
+        # no field, so the states written before it load.
+        current, prior = core.STATE_NEUTRAL['neo98_files.inc']
+        self.assertEqual(core.EXTRA['neo98_files.inc'].read_bytes().count(current), 1)
+        with tempfile.TemporaryDirectory() as folder:
+            before = Path(folder) / 'files.inc'
+            before.write_bytes(core.EXTRA['neo98_files.inc'].read_bytes().replace(current, prior))
+            with patch.dict(core.EXTRA, {'neo98_files.inc': before}):
+                self.assertEqual(core.state_identity(), REVIEWED)
+
+    def test_another_change_of_the_file_calls_changes_the_key(self):
+        with tempfile.TemporaryDirectory() as folder:
+            helper = Path(folder) / 'files.inc'
+            helper.write_bytes(core.EXTRA['neo98_files.inc'].read_bytes() + b'\nstatic unsigned probe;\n')
+            with patch.dict(core.EXTRA, {'neo98_files.inc': helper}):
+                self.assertNotEqual(core.state_identity(), REVIEWED)
+
     def test_changed_generated_frame_requires_an_unwind_review(self):
         name = 'src/cpu/core_dynrec/risc_armv8le.h'
         original = core.PATCHES[name]

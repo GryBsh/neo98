@@ -2125,29 +2125,6 @@ def patch_windows_paths(text):
     return text
 
 
-def windows_files():
-    """Windows: a long-name call that fails says so to DOS as well. It left
-    its error in AX alone, and COMMAND.COM, which asks DOS for the error of
-    the call it just made (INT 21h/59h), got that of an earlier call: after
-    the folder change it tries on a file name, or the open of a file that is
-    not there yet, it gave up, so `dir` of one file listed nothing and `copy`
-    copied nothing. By the code this is so on every system; it is corrected
-    in this build alone because the file is part of what a saved state of
-    the other systems depends on (state_identity)."""
-    text = replace_once((ROOT / 'tools/dosbox_pure_files.inc').read_text(encoding='utf-8'),
-                        'void LfnFail(Bit16u code) { reg_ax = code; CALLBACK_SCF(true); }',
-                        'void LfnFail(Bit16u code) { DOS_SetError(code); reg_ax = code; CALLBACK_SCF(true); }')
-    target = OUT / 'windows/neo98_files.inc'
-    if not target.is_file() or target.read_text(encoding='utf-8') != text:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text, encoding='utf-8', newline='\n')
-    return target
-
-
-if WINDOWS:
-    EXTRA['neo98_files.inc'] = windows_files()
-
-
 def patched_sources():
     patched = {name: function((SOURCE / name).read_text(encoding='utf-8')) for name, function in PATCHES.items()}
     if WINDOWS:
@@ -2207,6 +2184,34 @@ RESUME_COMPAT_EXTRA = {
 }
 
 
+# A correction in a file a saved state is named after, reviewed as one no
+# state depends on: a long-name call that fails records its error with DOS
+# (LfnFail in tools/dosbox_pure_files.inc), which is code and no field. For
+# the identity the file has the text each system had when its states were
+# written, so the states of before load: the Windows build had the
+# correction from its first day, the others had not. Any other change of the
+# file leaves a difference and changes the identity.
+STATE_NEUTRAL = {'neo98_files.inc': (
+    b'''// The error is recorded with DOS as well: COMMAND.COM asks DOS for the error
+// of the call it just made (INT 21h/59h) and got that of an earlier call.
+// After the folder change it tries on a file name, or the open of a file
+// that is not there yet, it gave up: `dir` of one file listed nothing and
+// `copy` copied nothing, in the Windows host with every such command.
+void LfnFail(Bit16u code) { DOS_SetError(code); reg_ax = code; CALLBACK_SCF(true); }''',
+    b'void LfnFail(Bit16u code) { DOS_SetError(code); reg_ax = code; CALLBACK_SCF(true); }' if WINDOWS else
+    b'void LfnFail(Bit16u code) { reg_ax = code; CALLBACK_SCF(true); }')}
+
+
+def state_bytes(name, path):
+    """The file as a saved state is named after it (STATE_NEUTRAL)."""
+    data = path.read_bytes()
+    if name in STATE_NEUTRAL:
+        current, prior = STATE_NEUTRAL[name]
+        if data.count(current) == 1:
+            data = data.replace(current, prior)
+    return data
+
+
 def archive_identity_sources():
     patched = patched_sources()
     extra = dict(EXTRA)
@@ -2258,7 +2263,7 @@ def state_identity():
         digest.update(hashlib.sha256(patched[name].encode()).digest())
     digest.update(INTERFACE.read_bytes())
     for name in sorted(extra):
-        digest.update(extra[name].read_bytes())
+        digest.update(state_bytes(name, extra[name]))
     digest.update(json.dumps(FLAGS).encode())
     digest.update(json.dumps(sources()).encode())
     digest.update((SOURCE / 'neo98-import.json').read_bytes())

@@ -571,7 +571,12 @@ bool LfnNext(LfnSearch& s, PhysPt at)
 	return false;
 }
 
-void LfnFail(Bit16u code) { reg_ax = code; CALLBACK_SCF(true); }
+// The error is recorded with DOS as well: COMMAND.COM asks DOS for the error
+// of the call it just made (INT 21h/59h) and got that of an earlier call.
+// After the folder change it tries on a file name, or the open of a file
+// that is not there yet, it gave up: `dir` of one file listed nothing and
+// `copy` copied nothing, in the Windows host with every such command.
+void LfnFail(Bit16u code) { DOS_SetError(code); reg_ax = code; CALLBACK_SCF(true); }
 void LfnFailDos() { LfnFail(dos.errorcode ? dos.errorcode : DOSERR_FILE_NOT_FOUND); }
 void LfnDone() { CALLBACK_SCF(false); }
 
