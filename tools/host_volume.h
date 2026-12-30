@@ -662,6 +662,9 @@ class Drive final : public Volume::Backend
         // The host directory as it was when it was read.
         struct timespec changed = {};
         ino_t inode = 0;
+        // Another writer can still change the directory without changing
+        // that time (Recent): until it is settled the names are compared.
+        bool unsettled = false;
     };
     // Where one guest path lands: its parent folder, its own name, its host
     // path and, when it exists, its record.
@@ -756,6 +759,22 @@ class Drive final : public Volume::Backend
 #else
         return info.st_mtim;
 #endif
+    }
+    // Whether a directory with this change time can still change without the
+    // time changing. A file system counts time in steps: NTFS in those of
+    // the clock of Windows, 1 to 16 ms, ext4 in those of the kernel, up to
+    // 10 ms, FAT in 2 s. A second change in the step of the first leaves the
+    // time as it is, so the same time says "unchanged" only once its step is
+    // over. A time on a whole second is taken for one of a file system that
+    // counts in seconds.
+    static bool Recent(const struct timespec &changed)
+    {
+        struct timespec now;
+        if (clock_gettime(CLOCK_REALTIME, &now))
+            return true;
+        const double age = double(now.tv_sec - changed.tv_sec) + double(now.tv_nsec - changed.tv_nsec) / 1e9;
+        const double step = changed.tv_nsec ? 0.02 : 3.0;
+        return age < step && age > -step;
     }
     // The last component of a guest path, as the caller spelled it.
     static std::string Leaf(const char *absolute)
@@ -995,8 +1014,24 @@ class Drive final : public Volume::Backend
             struct stat info;
             const bool there = !stat(host.c_str(), &info);
             const auto changed = there ? Changed(info) : timespec{};
-            if (!there || info.st_ino != known->second.inode ||
-                changed.tv_sec != known->second.changed.tv_sec || changed.tv_nsec != known->second.changed.tv_nsec)
+            bool outside = !there || info.st_ino != known->second.inode ||
+                           changed.tv_sec != known->second.changed.tv_sec || changed.tv_nsec != known->second.changed.tv_nsec;
+            if (!outside && known->second.unsettled)
+            {
+                // The same time proves nothing yet: a file another writer
+                // made in the step of that time (a DOS program its NAME.TMP
+                // right after this provider wrote the folder) was never
+                // seen, on NTFS in one run of four of
+                // tools/test_host_volume_outside.py. The names say it. The
+                // clock is asked first: what changes after it has said that
+                // the step is over gets a later time.
+                const bool recent = Recent(changed);
+                if (!Holds(known->second))
+                    outside = true;
+                else if (!recent)
+                    known->second.unsettled = false;
+            }
+            if (outside)
             {
                 Forget(relative);
                 ++outside_changes;
@@ -1018,6 +1053,7 @@ class Drive final : public Volume::Backend
         folder.relative = relative;
         folder.changed = Changed(info);
         folder.inode = info.st_ino;
+        folder.unsettled = Recent(folder.changed);
         FILE *file = fopen(LegacyData::ReadPath(host + "/.neo98-index").c_str(), "r");
         // Ended between taking the old index away and renaming the new one
         // (Save): the new one is complete.
@@ -1209,11 +1245,16 @@ class Drive final : public Volume::Backend
         // the old time stays, and the next look reads the folder again.
         // Taking the new time there hid a file a DOS program had renamed
         // while the provider wrote, for good.
+        // The time just taken is a recent one (Recent): the next looks
+        // compare the names until its step is over.
         struct stat info;
-        if (!stat(folder.host.c_str(), &info) && Holds(folder))
+        const bool there = !stat(folder.host.c_str(), &info);
+        const bool recent = there && Recent(Changed(info));
+        if (there && Holds(folder))
         {
             folder.changed = Changed(info);
             folder.inode = info.st_ino;
+            folder.unsettled = recent;
         }
     }
     // Whether the host folder holds exactly the entries the records know,

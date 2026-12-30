@@ -8,6 +8,11 @@
 // of its own write for the one of everything it has read: a file the other
 // writer made in between was never found again.
 //
+// The change time of a folder counts in steps, on NTFS of a millisecond and
+// more: a file the other writer makes in the step in which the provider last
+// wrote the folder leaves the time the provider holds. The provider compares
+// the names until that step is over (HostVolume::Drive::Recent).
+//
 //     build/analysis-venv/bin/python tools/test_host_volume_outside.py
 #include "host_volume.h"
 #include <cstdio>
@@ -77,6 +82,20 @@ int main(int argc, char **argv)
     for (unsigned i = 0; i < 3; ++i)
         found += drive.Find("C:\\RESULT.OUT", entry) ? 1 : 0;
     Check(found == 3, "and every look after it");
+
+    // Each look that finds a new file reads the folder again and writes its
+    // index; the next file of the other writer follows at once, often in the
+    // same step of the folder's change time. On NTFS one file in four was
+    // not found.
+    unsigned seen = 0;
+    const unsigned rounds = 200;
+    for (unsigned i = 0; i < rounds; ++i)
+    {
+        const std::string name = "NEXT" + std::to_string(i) + ".OUT";
+        Outside(root + "/" + name);
+        seen += drive.Find(("C:\\" + name).c_str(), entry) ? 1 : 0;
+    }
+    Check(seen == rounds, "a file the other writer makes right after the provider wrote the folder is found, 200 times");
     printf("host volume outside: %u of %u checks passed\n", checks - failed, checks);
     return failed ? 1 : 0;
 }

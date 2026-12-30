@@ -79,6 +79,17 @@ never found by Windows (about one MS-DOS window in two runs of
 `tools/test_dos_memory_host.py`). Now the old time stays then, and the next
 look reads the folder again (`tools/test_host_volume_outside.py`).
 
+The time of a folder counts in steps: on NTFS in those of the clock of
+Windows, a millisecond and more, on ext4 in those of the kernel, on FAT in
+two seconds. A file another writer makes in the step in which Neo98 last
+wrote the folder leaves the time Neo98 holds, and was not found: on Windows
+in one run of four of that test. While the time Neo98 holds is younger than
+such a step (20 ms, or 3 s for a time on a whole second), a look therefore
+compares the names in the folder with those it knows, and reads the folder
+again when they differ. A start of the Windows 98 desktop takes as long as
+before. The folders of a layer are compared by their times alone, as
+before: there the DOS machine writes through the provider.
+
 A look costs one `stat` of the folder per name that is not found, the same
 as before the layer's own folder was compared too:
 `tools/test_host_recreated_file.py` measures 2000 calls of
@@ -109,4 +120,5 @@ files whose names are spelled with combining marks or with the quotes and
 dashes of the code page.
 `tools/test_host_volume_outside.py` makes and renames files in a folder
 beside the provider and then has Windows write a file there: the files made
-beside it are found afterwards.
+beside it are found afterwards, also 200 files made one right after the
+other, each in the step of the folder's time in which Neo98 wrote last.
