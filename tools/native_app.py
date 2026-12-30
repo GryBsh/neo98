@@ -365,9 +365,16 @@ def build_windows_host(name, replaced, sanitized):
     if sanitized:
         raise RuntimeError('The Windows host has no sanitizer build')
     from native_build import compile_objects
+    # The programs of the devices service for Windows 98 (NEO98HW.EXE, the
+    # Camera program and its drivers), which the host seeds into C:.
+    from build_host_devices import build as build_hardware_manager
+    build_hardware_manager()
     cflags, library, runtime = windows_sdl()
-    # zlib packs the machine of a saved state (tools/host_savestate.h).
-    libraries = [str(library), '-mwindows', '-lole32', '-luuid', '-lgdiplus', '-ldwmapi', '-lcomctl32', '-lz']
+    # zlib packs the machine of a saved state (tools/host_savestate.h); the
+    # others are what the devices of the PC are asked through
+    # (tools/host_windows/devices_shell.cpp).
+    libraries = [str(library), '-mwindows', '-lole32', '-luuid', '-lgdiplus', '-ldwmapi', '-lcomctl32', '-lz',
+                 '-lsetupapi', '-lcfgmgr32', '-lmfuuid']
     # As on Linux: Vulkan unless NEO98_WITH_VULKAN=0 (--gpu none).
     with_vulkan = os.environ.get('NEO98_WITH_VULKAN', '1') == '1'
     if with_vulkan:
@@ -384,19 +391,23 @@ def build_windows_host(name, replaced, sanitized):
         libraries.append(str(loader))
         runtime = [*runtime, shaderc]
     shell = compile_objects(ROOT, [ROOT / 'tools/host_windows/window_shell.cpp', ROOT / 'tools/host_windows/state_window.cpp',
-                                   ROOT / 'tools/host_windows/seamless_shell.cpp', ROOT / 'tools/host_windows/setup_window.cpp'],
+                                   ROOT / 'tools/host_windows/seamless_shell.cpp', ROOT / 'tools/host_windows/setup_window.cpp',
+                                   ROOT / 'tools/host_windows/devices_shell.cpp'],
                             ['-std=c++17', '-O2', '-g', '-D_WIN32_WINNT=0x0A00', '--no-default-config', *cflags],
                             neo98.tool_environment(), ROOT / 'build/native-app/object-cache-fast')
     # MS-DOS programs, as in the Linux host: the provider is linked in, and
     # the core it opens goes beside the program with its other libraries.
     from build_dosbox_pure import core_dylib
     dos_vm = dos_vm_objects(FAST_FLAGS, ROOT / 'build/native-app/object-cache-fast')
+    # The devices service's side of the PC, in the words of the service.
+    devices = compile_objects(ROOT, [ROOT / 'tools/host_devices/windows.cpp'], FAST_FLAGS, neo98.tool_environment(),
+                              ROOT / 'build/native-app/object-cache-fast')
     cflags = [*cflags, '-DNEO98_WITH_DOSBOX']
     runtime = [*runtime, core_dylib()]
     # -mwindows: no console window opens with the program; started from a
     # terminal it writes there (WindowShell::Console).
     binary = build_fast('neo98_windows.cpp', name, compile_flags=cflags, link_flags=libraries,
-                        extra_inputs=[*shell, *dos_vm, *(vulkan_objects() if with_vulkan else [])], replaced=replaced)
+                        extra_inputs=[*shell, *dos_vm, *devices, *(vulkan_objects() if with_vulkan else [])], replaced=replaced)
     beside(binary, runtime)
     windows_dependencies(binary, runtime)
     # The tests name the host build/native-app/neo98-host, as it is called on

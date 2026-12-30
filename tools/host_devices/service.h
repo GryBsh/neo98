@@ -328,14 +328,15 @@ public:
     // NEO98HW.EXE and the Camera program CAMERA.EXE to C:\WINDOWS, the version
     // file of the camera driver NEO98CAP.DRV (src/win16_capture.cpp) and the
     // force feedback driver NEO98FF.DLL to C:\WINDOWS\SYSTEM, from the folder
-    // of the host program or its package. The shortcut of Camera goes to
+    // of the host program or its package (the package of Windows has them in
+    // a folder beside the program). The shortcut of Camera goes to
     // Programs > Accessories > Multimedia once, as Setup leaves a shortcut:
     // one the user deleted stays deleted only while the program is there.
     static constexpr char CameraShortcut[]="C:\\WINDOWS\\Start Menu\\Programs\\Accessories\\Multimedia\\Camera.lnk";
     static bool SeedFiles()
     {
         const auto exe=std::filesystem::path(HostSettings::Executable()).parent_path();
-        for(const auto &folder:{exe/"../share/neo98",exe/"../Resources",exe/"../host-devices"})
+        for(const auto &folder:{exe/"../share/neo98",exe/"../Resources",exe/"../host-devices",exe/"host-devices"})
         {
             bool seeded=false;
             unsigned node=0;const bool camera_known=!Files::System().Lookup("C:\\WINDOWS\\CAMERA.EXE",node);

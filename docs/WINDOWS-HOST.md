@@ -4,8 +4,8 @@ Neo98 builds and runs on 64-bit Windows 10 and 11 with the compilers of
 MSYS2. This host is experimental and newer than the Linux one: the Windows
 98 desktop, its programs, MS-DOS programs, sound, networking, Direct3D on
 the graphics card, game machines with their saved states, the seamless
-view and the command-line host work ([What is missing](#what-is-missing)
-lists the rest). [The package](#the-package) is a folder that runs on a PC
+view, the devices of the PC and the command-line host work
+([What is missing](#what-is-missing) lists the rest). [The package](#the-package) is a folder that runs on a PC
 without MSYS2, installs Windows 98 in a window and keeps itself up to date.
 
 There are two programs, both in `build/native-app`:
@@ -113,8 +113,9 @@ python neo98.py app     # build/Neo98-windows-x64/Neo98 and build/Neo98-windows-
 builds the two hosts and puts them into one folder with everything they
 need: `Neo98.exe` (the window host, without its debug information),
 `neo98-cli.exe`, the DLLs of MSYS2 they load, the setup toolkit in
-`toolkit`, the scripts of setup and of updates in `setup\tools`, and the
-license texts. The folder is 237 MB and its zip 84 MB. It starts from any
+`toolkit`, the scripts of setup and of updates in `setup\tools`, the
+programs the host puts into Windows 98 for the devices of the PC in
+`host-devices`, and the license texts. The folder is 237 MB and its zip 84 MB. It starts from any
 place on a PC that has no MSYS2, and it holds no file of Windows 98.
 
 The two programs of the package are a build of their own, without Unicorn
@@ -237,15 +238,64 @@ and exits.
 | --- | --- |
 | File | Open program…, Open as game machine…, Game machines, Quit |
 | Edit | Cut, Copy, Paste (Ctrl+X, C, V for the program in front) |
-| Machine | Pause, Restart, Save state, Load latest state, States…, Send Ctrl+Alt+Delete, Start menu, Write crash report |
+| Machine | Pause, Restart, Save state, Load latest state, States…, Send Ctrl+Alt+Delete, Start menu, Serial ports, Write crash report |
 | View | Scale 1x to 4x, Full screen (F11), Seamless view (Ctrl+Shift+S), Show Windows 98 taskbar in seamless view, Show Windows 98 desktop icons in seamless view |
 | Drives | Folder as drive D:…, Insert CD-ROM image…, Insert folder as CD-ROM…, Eject CD-ROM |
-| Network | Internet connected |
+| Network | Internet connected, Wireless networks of the PC in Windows 98 |
 
 Ctrl+Alt lets go of a mouse that a game holds. Alt and F10 go to Windows
 98, not to the menu bar of the window. Without `--scale`, the window is as
 large as the monitor's scaling makes everything else. Text and pictures on
 the clipboard go both ways.
+
+### Devices of the PC
+
+Windows 98 gets the devices of the PC through the same service as on the
+other hosts (`tools/host_devices/service.h`). Its program in Windows 98,
+"Unplug or Eject Hardware" in the tray of the taskbar, starts with the
+desktop; a game machine has no tray and no such program.
+
+- **Drives.** A stick, a memory card, a floppy disk, a disc or a mounted
+  disc image of the PC becomes a drive of Windows 98 when it is put in: a
+  floppy disk A:, a disc the first free CD-ROM letter from E:, anything
+  else the next letter from F:. Windows 98 can eject it, which ejects it
+  on the PC. A fixed disk on USB is not taken, since Windows calls it a
+  fixed disk and Windows 98 would write on it unasked; `--drive` gives it
+  to Windows 98. A drive the host already serves (a disc of the PC named
+  with `--cdrom` or in the **Drives** menu) gets no second letter.
+- **Game controllers** are the joysticks of Windows 98, with force
+  feedback where the controller has it, and **the battery** of a notebook
+  is the one Windows 98 shows.
+- **A camera** of the PC is the capture device of Windows 98 and the
+  picture of its Camera program (Programs → Accessories → Multimedia). It
+  is opened when a program of Windows 98 starts to capture and closed when
+  it stops. Where Windows refuses the camera to desktop apps (Settings →
+  Privacy & security → Camera), the Camera program says so.
+- **Devices on USB** are listed with the names they give themselves.
+- **Wireless networks.** `--wifi`, or **Network → Wireless networks of the
+  PC in Windows 98**, shows the wireless adapter of the PC in Windows 98:
+  the networks it sees, and connecting to one, with the key Windows has
+  saved or one typed in Windows 98. It is off unless asked for. Since
+  Windows 11 24H2 a program sees the networks only with Location services
+  on for desktop apps (Settings → Privacy & security → Location); without
+  them Windows 98 shows the adapter and says why its list is empty.
+- **Serial ports.** COM1 to COM4 of Windows 98 lead nowhere until they are
+  given an endpoint, in **Machine → Serial ports** or in `NEO98_COM1` to
+  `NEO98_COM4` before the start: a COM port of the PC (`COM3`), a named
+  pipe another program serves (`\\.\pipe\NAME`, as a virtual machine
+  offers for its serial port) or a program on the network
+  (`tcp:HOST:PORT`). The menu lists the COM ports the PC has at that
+  moment; **Other…** takes any of the three. A COM port of the PC gets the
+  speed, the data, parity and stop bits, DTR, RTS and the break that the
+  program of Windows 98 sets, and shows its CTS, DSR, ring and carrier; a
+  pipe and a TCP connection are a cable with CTS, DSR and carrier on. The
+  port can be given another endpoint while no program of Windows 98 has it
+  open. A game machine keeps its endpoints and whether it has the wireless
+  adapter.
+
+`NEO98_TEST_CAMERA` (`on`, `wide`, `dark`, `denied`, `ask`, `none`) puts a
+test camera in the place of the cameras of the PC and `NEO98_TEST_BATTERY`
+a battery, as on the other hosts.
 
 ### The seamless view
 
@@ -388,8 +438,13 @@ that chose the hosted Linux path now choose it on Windows too.
   `posix` holds the headers that MinGW lacks or has differently
   (`sys/mman.h`, `sys/socket.h`, `poll.h`, `dirent.h`, `spawn.h`, …); it is
   first on the include path of the host layer. `posix_files.cpp`,
-  `posix_net.cpp` and `posix_process.cpp` implement them over Win32 and
-  Winsock and are compiled without those headers. File names are UTF-8
+  `posix_net.cpp`, `posix_process.cpp` and the other `posix_*.cpp` files
+  implement them over Win32 and Winsock and are compiled without those
+  headers. `posix_print.cpp` hands the text of a `printf` or `fprintf` for
+  the log to Windows in one write: the C library of Windows has no line
+  buffering and writes such a stream character by character, which mixed
+  the lines of two threads letter by letter and cost a call of the system
+  for each character. File names are UTF-8
   (the manifest sets the code page), paths may be long, and a file's
   number has 64 bits: MinGW's `ino_t` has 16, which made every folder look
   changed on each look.
@@ -398,6 +453,24 @@ that chose the hosted Linux path now choose it on Windows too.
   `tools/host_windows/window_shell.cpp` adds what is Win32: the menu bar,
   the file dialogs, the clipboard and the console of a host started from a
   terminal.
+- **The devices of the PC** come in two files, split as the window is.
+  `tools/host_devices/windows.cpp` is the back end of the devices service
+  (`tools/host_devices/platform.h`), in the words of the service;
+  `tools/host_windows/devices_shell.cpp` asks Windows: the drive letters
+  and their media, SetupAPI for the devices on USB and the cameras, Media
+  Foundation for the pictures of a camera, and the wireless service
+  (`wlanapi`). Media Foundation and the wireless service are opened by
+  name when they are first needed, so the host also starts on an N edition
+  of Windows, which has no Media Foundation. The programs for Windows 98
+  (`NEO98HW.EXE`, `CAMERA.EXE` and two drivers, `tools/build_host_devices.py`)
+  are built with every host and lie in `build\host-devices`.
+- **Serial devices** are part of the POSIX layer
+  (`tools/host_windows/posix_serial.cpp`): `tools/host_comm.h` opens the
+  endpoint of a COM port with `open`, sets its line with `tcsetattr` and
+  `ioctl` and reads and writes without waiting, and the layer does that
+  with a COM port of the PC or a named pipe. Windows has no handle that
+  never waits, so each such descriptor keeps one read and one write under
+  way and answers `EAGAIN` while they are.
 - **3D graphics** are the Vulkan renderer of the Linux host
   (`tools/host_vulkan.cpp`), unchanged but for the surface it shows on.
   Direct3D of the guest draws on the graphics card of the PC; `--gpu none`
@@ -632,7 +705,7 @@ test that needs Windows 98 counts as such; started by itself
 (`build/analysis-venv/bin/python tools/test_NAME.py`) such a test takes
 `build/win98-c`. `tools/public_tests.json` lists under
 `windows-x64` the tests of what this host does not have (ARM64 programs,
-the host devices service).
+Media Center).
 
 The tests are written for macOS and Linux. What they take for granted there
 is given to them in one place each instead of in every test. What concerns
@@ -742,6 +815,19 @@ GitHub's place, and looks whether a file of the person in the folder is
 still there. It needs a package with a version:
 `NEO98_RELEASE_VERSION=0.0.1 python tools/windows_app.py --release`.
 
+### Devices of the PC
+
+`tools/test_windows_serial.py` checks the serial devices of the layer
+without a COM port: how a line format becomes the one of Windows (speed,
+data, parity and stop bits, flow control), that a port the PC lacks is
+refused, and bytes both ways through a named pipe the test serves, also
+with the far end slow to read, with the far end gone and through the
+ports of `tools/host_comm.h` as a program of Windows 98 uses them.
+`tools/test_host_devices_claims.py` and, with Windows 98,
+`tools/test_camera_host.py` (the test camera through the capture driver)
+run as on the other hosts. `tools/test_windows_log_lines.py` prints from
+two threads into one file and finds every line whole.
+
 ### Timed input
 
 The host tests drive the host with `NEO98_HOST_INPUT="seconds:action=value;..."`,
@@ -788,7 +874,17 @@ of MSYS2 write a path, it is the file of the PC when there is one.
   and a state that is loaded there starts the game over with the files of
   the state; a DOS game is saved everywhere. The menu items have no keys
   yet.
-- **Serial ports**, the hardware manager and the host devices service.
+- **Of the devices of the PC:** what the PC this port was written on does
+  not have was built and not tried: a COM port (the tests reach the same
+  code through a named pipe, and check how the line format is read), a
+  camera (the test camera runs), a stick, a memory card and a floppy disk
+  (a disc image mounted in Windows became a drive of Windows 98, could be
+  read, went away with the image and was ejected), a game controller with
+  its force feedback, and a notebook's battery. Of the wireless adapter,
+  the adapter and its radio were read; the list of networks, connecting,
+  disconnecting and forgetting a network were not tried. An external disk on USB is no medium for the service
+  (`--drive` gives it to Windows 98), and a disc image mounted in Windows
+  that is also given to Neo98 as an image shows twice.
 - **Of the package:** it is a zip, not an installer: there is no entry in
   the Start menu, no program to remove it, and `.exe` files and CD images
   are not opened with it from Explorer. The programs are not signed, so
@@ -844,7 +940,7 @@ of MSYS2 write a path, it is the file of the PC when there is one.
   without unexpected failures ([Tests](#tests)). There are no sanitizer
   builds: clang of UCRT64 comes without those runtimes.
 - **Small parts of the window host**: the note in the title when a program
-  stopped answering, the microphone item of the menu, a joystick.
+  stopped answering, the microphone item of the menu.
 
 ## Licenses in a Windows build
 

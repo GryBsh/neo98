@@ -10,6 +10,7 @@
 #include <shellapi.h>
 #include <commctrl.h>
 #include <shobjidl.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -29,10 +30,17 @@ enum : unsigned
     IdNetwork,
     IdGameCreate, IdGameNone, IdStateSave, IdStateLoad, IdStates,
     IdUpdate, IdUpdateAutomatic,
+    IdWifi,
     IdGameFirst = 400, IdGameLast = 499,
+    // Machine > Serial ports: SerialStep ids for each of COM1 to COM4, the
+    // first for no endpoint, the second for one the person types, then the
+    // endpoints the menu lists.
+    IdSerialFirst = 500, SerialStep = 40, IdSerialLast = IdSerialFirst + 4 * SerialStep - 1,
 };
 HWND window = nullptr;
-HMENU bar = nullptr, games_menu = nullptr, help_menu = nullptr;
+HMENU bar = nullptr, games_menu = nullptr, help_menu = nullptr, serial_menus[4] = {};
+// What the menu of each COM port lists after its first two items.
+std::vector<std::string> serial_items[4];
 WNDPROC previous = nullptr;
 std::deque<Request> requests;
 std::function<void()> before_menu;
@@ -95,12 +103,140 @@ void QueuePath(Action action, const char *given, const wchar_t *title, bool fold
     std::string path = given ? given : Pick(title, folder, types, type_count);
     if (!path.empty()) Queue(action, 0, std::move(path));
 }
+// A line of text from the person: Windows has no window of its own for it.
+struct TextAsk { std::wstring title, prompt, text; };
+INT_PTR CALLBACK TextProcedure(HWND dialog, UINT message, WPARAM wparam, LPARAM lparam)
+{
+    if (message == WM_INITDIALOG)
+    {
+        const auto *ask = reinterpret_cast<const TextAsk *>(lparam);
+        SetWindowLongPtrW(dialog, DWLP_USER, lparam);
+        SetWindowTextW(dialog, ask->title.c_str());
+        SetDlgItemTextW(dialog, 100, ask->prompt.c_str());
+        SetDlgItemTextW(dialog, 101, ask->text.c_str());
+        SendDlgItemMessageW(dialog, 101, EM_SETSEL, 0, -1);
+        return TRUE;
+    }
+    if (message == WM_COMMAND && (LOWORD(wparam) == IDOK || LOWORD(wparam) == IDCANCEL))
+    {
+        auto *ask = reinterpret_cast<TextAsk *>(GetWindowLongPtrW(dialog, DWLP_USER));
+        if (LOWORD(wparam) == IDOK && ask)
+        {
+            wchar_t text[512] = L"";
+            GetDlgItemTextW(dialog, 101, text, 512);
+            ask->text = text;
+        }
+        EndDialog(dialog, LOWORD(wparam));
+        return TRUE;
+    }
+    return FALSE;
+}
+bool AskText(TextAsk &ask)
+{
+    // The dialog is described in memory, in the units Windows reads: a
+    // header, then each control on a 4-byte boundary.
+    std::vector<WORD> words;
+    const auto number = [&](DWORD value) { words.push_back(LOWORD(value)); words.push_back(HIWORD(value)); };
+    const auto text = [&](const wchar_t *value) { for (; *value; ++value) words.push_back(WORD(*value)); words.push_back(0); };
+    const auto control = [&](DWORD style, WORD x, WORD y, WORD width, WORD height, WORD id, WORD kind, const wchar_t *title) {
+        if (words.size() & 1) words.push_back(0);
+        number(style | WS_CHILD | WS_VISIBLE); number(0);
+        for (const WORD value : {x, y, width, height, id, WORD(0xffff), kind}) words.push_back(value);
+        text(title);
+        words.push_back(0);
+    };
+    number(WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER | DS_SETFONT); number(0);
+    for (const WORD value : {WORD(4), WORD(0), WORD(0), WORD(270), WORD(84), WORD(0), WORD(0)}) words.push_back(value);
+    text(L"");
+    words.push_back(9);
+    text(L"Segoe UI");
+    control(SS_LEFT, 8, 8, 254, 28, 100, 0x0082, L"");
+    control(ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP, 8, 40, 254, 14, 101, 0x0081, L"");
+    control(BS_DEFPUSHBUTTON | WS_TABSTOP, 156, 62, 50, 14, IDOK, 0x0080, L"OK");
+    control(BS_PUSHBUTTON | WS_TABSTOP, 212, 62, 50, 14, IDCANCEL, 0x0080, L"Cancel");
+    return DialogBoxIndirectParamW(GetModuleHandleW(nullptr), reinterpret_cast<const DLGTEMPLATE *>(words.data()), window,
+                                   TextProcedure, reinterpret_cast<LPARAM>(&ask)) == IDOK;
+}
+// The COM ports of the PC, in the order of their numbers.
+std::vector<std::string> SerialPorts()
+{
+    std::vector<std::string> ports;
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DEVICEMAP\\SERIALCOMM", 0, KEY_READ, &key) != ERROR_SUCCESS) return ports;
+    for (DWORD i = 0;; ++i)
+    {
+        wchar_t name[256] = L"", value[64] = L"";
+        DWORD name_count = 256, bytes = sizeof value - sizeof(wchar_t), type = 0;
+        const LSTATUS found = RegEnumValueW(key, i, name, &name_count, nullptr, &type, reinterpret_cast<BYTE *>(value), &bytes);
+        if (found == ERROR_NO_MORE_ITEMS) break;
+        if (found != ERROR_SUCCESS || type != REG_SZ || !value[0]) continue;
+        ports.push_back(Narrow(value));
+    }
+    RegCloseKey(key);
+    const auto order = [](const std::string &port) { return port.size() > 3 ? atoi(port.c_str() + 3) : 0; };
+    std::sort(ports.begin(), ports.end(), [&](const std::string &a, const std::string &b) { return order(a) < order(b); });
+    ports.erase(std::unique(ports.begin(), ports.end()), ports.end());
+    if (ports.size() > SerialStep - 3) ports.resize(SerialStep - 3);
+    return ports;
+}
+// Machine > Serial ports > COMn: no endpoint, the COM ports the PC has now,
+// the endpoint in use when it is another one, and one to type.
+void SerialMenus()
+{
+    const auto ports = SerialPorts();
+    for (unsigned port = 0; port < 4; ++port)
+    {
+        const HMENU menu = serial_menus[port];
+        if (!menu) continue;
+        while (GetMenuItemCount(menu) > 0) DeleteMenu(menu, 0, MF_BYPOSITION);
+        const unsigned first = IdSerialFirst + port * SerialStep;
+        const std::string &now = shown.com[port];
+        auto &items = serial_items[port];
+        items = ports;
+        if (!now.empty() && std::find(items.begin(), items.end(), now) == items.end()) items.push_back(now);
+        AppendMenuW(menu, MF_STRING | (now.empty() ? MF_CHECKED : 0), first, L"&Not connected");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        for (size_t i = 0; i < items.size(); ++i)
+        {
+            std::wstring text;
+            for (const wchar_t c : Wide(items[i])) { text += c; if (c == L'&') text += c; }
+            if (i < ports.size()) text += L" of the PC";
+            AppendMenuW(menu, MF_STRING | (items[i] == now ? MF_CHECKED : 0), first + 2 + unsigned(i), text.c_str());
+        }
+        if (ports.empty()) AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"(the PC has no COM port)");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, first + 1, L"&Other...");
+    }
+}
 bool Command(unsigned id, const char *path = nullptr)
 {
     static const COMDLG_FILTERSPEC programs[] = {
         {L"Programs and CD images", L"*.exe;*.com;*.bat;*.pif;*.lnk;*.iso;*.cue"}, {L"All files", L"*.*"}};
     static const COMDLG_FILTERSPEC images[] = {{L"CD images", L"*.iso;*.cue"}, {L"All files", L"*.*"}};
     static const COMDLG_FILTERSPEC games[] = {{L"Programs", L"*.exe;*.com;*.bat"}, {L"All files", L"*.*"}};
+    if (id >= IdSerialFirst && id <= IdSerialLast)
+    {
+        const unsigned port = (id - IdSerialFirst) / SerialStep, item = (id - IdSerialFirst) % SerialStep;
+        if (path) { Queue(Action::ComPort, int(port) + 1, path); return true; }
+        if (item == 0) { Queue(Action::ComPort, int(port) + 1); return true; }
+        if (item == 1)
+        {
+            TextAsk ask;
+            ask.title = L"COM" + std::to_wstring(port + 1) + L" of Windows 98";
+            ask.prompt = L"Where this port leads: a COM port of the PC (COM3), a program on the network "
+                         L"(tcp:HOST:PORT) or a named pipe (\\\\.\\pipe\\NAME).";
+            ask.text = Wide(shown.com[port]);
+            if (!AskText(ask)) return true;
+            std::string endpoint = Narrow(ask.text.c_str());
+            while (!endpoint.empty() && endpoint.back() == ' ') endpoint.pop_back();
+            while (!endpoint.empty() && endpoint.front() == ' ') endpoint.erase(0, 1);
+            Queue(Action::ComPort, int(port) + 1, endpoint);
+            return true;
+        }
+        if (item - 2 >= serial_items[port].size()) return false;
+        Queue(Action::ComPort, int(port) + 1, serial_items[port][item - 2]);
+        return true;
+    }
     if (id >= IdGameFirst && id <= IdGameLast)
     {
         if (id - IdGameFirst >= shown.games.size()) return false;
@@ -133,6 +269,7 @@ bool Command(unsigned id, const char *path = nullptr)
     case IdCdromFolder: QueuePath(Action::InsertCdrom, path, L"Folder as CD-ROM", true); return true;
     case IdEject: Queue(Action::EjectCdrom); return true;
     case IdNetwork: Queue(Action::Network); return true;
+    case IdWifi: Queue(Action::Wifi, !shown.wifi); return true;
     case IdUpdate: Queue(Action::Update); return true;
     case IdUpdateAutomatic: Queue(Action::UpdateAutomatic, !shown.update_automatic); return true;
     }
@@ -196,7 +333,12 @@ LRESULT CALLBACK Procedure(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam
     if (taskbar_created && message == taskbar_created && tray_shown) TrayIcon(true);
     // A choice in the menu bar; accelerators and controls have none here.
     if (message == WM_COMMAND && !lparam && HIWORD(wparam) == 0 && Command(LOWORD(wparam))) return 0;
-    if (message == WM_ENTERMENULOOP && before_menu) before_menu();
+    if (message == WM_ENTERMENULOOP)
+    {
+        // The COM ports of the PC come and go with their devices.
+        SerialMenus();
+        if (before_menu) before_menu();
+    }
     // Alt and F10 are keys of the guest: they do not open this menu bar.
     if (message == WM_SYSCOMMAND && (wparam & 0xfff0) == SC_KEYMENU) return 0;
     return CallWindowProcW(previous, hwnd, message, wparam, lparam);
@@ -287,6 +429,9 @@ bool Attach(SDL_Window *sdl_window)
     AppendMenuW(machine, MF_STRING, IdCtrlAltDelete, L"Send Ctrl+Alt+&Delete");
     AppendMenuW(machine, MF_STRING, IdStartMenu, L"&Start menu");
     AppendMenuW(machine, MF_SEPARATOR, 0, nullptr);
+    HMENU serial = Popup(machine, L"Serial p&orts");
+    for (unsigned port = 0; port < 4; ++port) serial_menus[port] = Popup(serial, (L"COM&" + std::to_wstring(port + 1)).c_str());
+    AppendMenuW(machine, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(machine, MF_STRING, IdReport, L"&Write crash report");
     HMENU view = Popup(bar, L"&View");
     AppendMenuW(view, MF_STRING, IdScale1, L"Scale &1x");
@@ -307,6 +452,7 @@ bool Attach(SDL_Window *sdl_window)
     AppendMenuW(drives, MF_STRING, IdEject, L"&Eject CD-ROM");
     HMENU network = Popup(bar, L"&Network");
     AppendMenuW(network, MF_STRING, IdNetwork, L"&Internet connected");
+    AppendMenuW(network, MF_STRING, IdWifi, L"&Wireless networks of the PC in Windows 98");
     previous = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(Procedure)));
     SetMenu(window, bar);
     shown_once = false;
@@ -409,6 +555,8 @@ void Update(const State &state)
     CheckMenuItem(bar, IdSeamlessTaskbar, state.seamless_taskbar ? MF_CHECKED : MF_UNCHECKED);
     CheckMenuItem(bar, IdSeamlessIcons, state.seamless_icons ? MF_CHECKED : MF_UNCHECKED);
     CheckMenuItem(bar, IdNetwork, state.online ? MF_CHECKED : MF_UNCHECKED);
+    CheckMenuItem(bar, IdWifi, state.wifi ? MF_CHECKED : MF_UNCHECKED);
+    SerialMenus();
     CheckMenuRadioItem(bar, IdScale1, IdScale4, IdScale1 + (state.scale >= 1 && state.scale <= 4 ? state.scale - 1 : 0), MF_BYCOMMAND);
     EnableMenuItem(bar, IdEject, state.cdrom.empty() ? MF_GRAYED : MF_ENABLED);
     SetText(IdEject, state.cdrom.empty() ? std::wstring(L"&Eject CD-ROM")
@@ -432,7 +580,10 @@ bool Perform(const char *name, const char *path)
         {"fullscreen", IdFullscreen}, {"seamless", IdSeamless}, {"seamless-taskbar", IdSeamlessTaskbar},
         {"seamless-icons", IdSeamlessIcons}, {"drive-d", IdDriveD}, {"cdrom", IdCdromImage}, {"eject", IdEject},
         {"network", IdNetwork}, {"game-create", IdGameCreate}, {"state-save", IdStateSave}, {"state-load", IdStateLoad},
-        {"states", IdStates}, {"update", IdUpdate}, {"update-automatic", IdUpdateAutomatic}};
+        {"states", IdStates}, {"update", IdUpdate}, {"update-automatic", IdUpdateAutomatic}, {"wifi", IdWifi}};
+    // A COM port with its endpoint, as the menu of the other hosts names it: an empty one is none.
+    if (name && !strncmp(name, "com", 3) && name[3] >= '1' && name[3] <= '4' && !name[4])
+    { Queue(Action::ComPort, name[3] - '0', path ? path : ""); return true; }
     // A game machine is named by its folder: the menu's items are numbered.
     if (name && !strcmp(name, "game-launch") && path && *path) { Queue(Action::GameLaunch, 0, path); return true; }
     for (const auto &item : items)

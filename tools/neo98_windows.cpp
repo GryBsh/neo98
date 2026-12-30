@@ -33,6 +33,7 @@
 #include "host_windows/window_shell.h"
 #include "host_windows/seamless.h"
 #include "host_update.h"
+#include "host_devices/service.h"
 #include <algorithm>
 #include <map>
 #include <spawn.h>
@@ -228,6 +229,7 @@ struct GameMachine
         options.seamless_icons = saved.seamless_icons;
         options.seamless_dock = saved.seamless_dock;
         options.offline = !saved.online;
+        options.wifi = saved.wifi;
         options.net_listen = saved.net_listen;
         options.wheel_focus = saved.wheel_focus;
         for (unsigned port = 0; port < 4; ++port)
@@ -274,13 +276,17 @@ struct GameMachine
         return true;
     }
     // What the person changed of the view is the game's from then on.
-    void Keep(unsigned scale, bool fullscreen, bool online, bool seamless, const WindowsHost::SeamlessChoice &choice)
+    void Keep(unsigned scale, bool fullscreen, bool online, bool seamless, const WindowsHost::SeamlessChoice &choice, bool wifi,
+              const std::string *com)
     {
         if (folder.empty() || (saved.scale == int(scale) && saved.fullscreen == fullscreen && saved.online == online &&
                                saved.seamless == seamless && saved.seamless_taskbar == choice.taskbar &&
-                               saved.seamless_icons == choice.icons)) return;
+                               saved.seamless_icons == choice.icons && saved.wifi == wifi && saved.com[0] == com[0] &&
+                               saved.com[1] == com[1] && saved.com[2] == com[2] && saved.com[3] == com[3])) return;
         saved.scale = int(scale); saved.fullscreen = fullscreen; saved.online = online;
         saved.seamless = seamless; saved.seamless_taskbar = choice.taskbar; saved.seamless_icons = choice.icons;
+        saved.wifi = wifi;
+        for (unsigned port = 0; port < 4; ++port) saved.com[port] = com[port];
         if (!HostSettings::Save(saved)) fprintf(stderr, "Could not save settings: %s\n", HostSettings::File().c_str());
     }
 };
@@ -429,6 +435,11 @@ int main(int argc, char **argv)
     // MS-DOS mode is a machine that ends with its program, and so is a game
     // machine.
     DosVm::EndWithProgram(!game.folder.empty() || X86::Application::DosModeBoot());
+    // The devices of the PC for Windows 98: drives with a medium, cameras,
+    // game controllers, the battery and, with --wifi, the wireless adapter
+    // (tools/host_devices/service.h, tools/host_devices/windows.cpp).
+    HostDeviceService::Service hardware;
+    hardware.Install();
     static LinuxHost::Session session(argc, argv, options);
     struct SessionCleanup { ~SessionCleanup() { session.Stop(); } } session_cleanup;
     LinuxHost::States states(game.folder);
@@ -716,6 +727,11 @@ int main(int argc, char **argv)
     auto next_state_menu = start;
     WindowShell::State shell_state;
     shell_state.game = !game.folder.empty();
+    bool wifi = options.wifi;
+    hardware.SetWifi(wifi);
+    shell_state.wifi = wifi;
+    for (unsigned port = 0; port < 4; ++port)
+        if (const char *endpoint = getenv(("NEO98_COM" + std::to_string(port + 1)).c_str())) shell_state.com[port] = endpoint;
     // The package looks for a new version of itself (tools/host_update.h).
     HostUpdate::Watch updates;
     updates.Begin(HostMachineState::Engines(),
@@ -917,6 +933,32 @@ int main(int argc, char **argv)
         session.RefreshDos(&roots);
 #endif
     };
+    // A medium of the PC that the devices service gave a letter is a drive
+    // like the others: a file on it has a guest path, and a DOS machine gets
+    // it. The service leaves out what the host serves itself, so that a disc
+    // of the PC behind E: does not get a second letter; its own drives are
+    // not among those.
+    std::set<char> service_letters;
+    std::map<char, std::string> claimed_roots;
+    bool claimed_once = false;
+    const auto claim_drives = [&] {
+        if (claimed_once && claimed_roots == roots) return;
+        claimed_roots = roots;
+        claimed_once = true;
+        std::string paths[26];
+        for (const auto &root : roots)
+            if (root.first >= 'A' && root.first <= 'Z' && !service_letters.count(root.first)) paths[root.first - 'A'] = root.second;
+        HostDeviceService::Claim(paths, 26);
+    };
+    hardware.media_changed = [&](char letter, const std::string &path) {
+        if (path.empty()) { roots.erase(letter); service_letters.erase(letter); }
+        else { roots[letter] = path; service_letters.insert(letter); }
+        // A line in the session log for a hand test, as for the other drives.
+        if (path.empty()) printf("NEO98 HOST drive %c: medium removed\n", letter);
+        else printf("NEO98 HOST drive %c: medium %s\n", letter, path.c_str());
+        refresh_dos();
+    };
+    claim_drives();
     // A file of the PC as the guest names it: in a mounted folder, or else
     // its own folder becomes the next free drive. That drive comes without
     // WM_DEVICECHANGE: Explorer answers the arrival of a drive with a folder
@@ -987,6 +1029,9 @@ int main(int argc, char **argv)
                    Sound::Shared().RenderedFrames(), Sound::Shared().AudibleFrames(), cpu / 100, cpu % 100);
             fflush(stdout);
         }
+        // A game machine has no tray, and so no hardware program in it.
+        claim_drives();
+        hardware.Pump(*session.app, game.folder.empty());
         SDL_Event event;
         while (SDL_PollEvent(&event))
         {
@@ -1328,9 +1373,13 @@ int main(int argc, char **argv)
                 make.source.seamless = seamless_wanted;
                 make.source.seamless_windows = seamless_choice.windows;
                 make.source.online = online;
+                make.source.wifi = wifi;
+                for (unsigned port = 0; port < 4; ++port) make.source.com[port] = shell_state.com[port];
                 make.source.net_listen = options.net_listen;
+                // A stick of the PC is no drive of the game: it comes and goes.
                 for (const auto &root : roots)
-                    if (root.first > 'C' && Volume::Type(root.first) != Volume::Cdrom) make.source.drives[root.first - 'A'] = root.second;
+                    if (root.first > 'C' && Volume::Type(root.first) != Volume::Cdrom && !service_letters.count(root.first))
+                        make.source.drives[root.first - 'A'] = root.second;
                 Registry::Flush();
                 HostGameMachine::Result result;
                 if (!HostGameMachine::Create(make, HostSettings::Executable(), result))
@@ -1379,6 +1428,29 @@ int main(int argc, char **argv)
                 session.network.SetOnline(online);
                 printf("NEO98 HOST network %s\n", online ? "online" : "offline");
             }
+            else if (request.action == Action::Wifi)
+            {
+                wifi = request.value != 0;
+                hardware.SetWifi(wifi);
+                printf("NEO98 HOST wireless %s\n", wifi ? "shown" : "hidden");
+            }
+            else if (request.action == Action::ComPort && request.value >= 1 && request.value <= 4)
+            {
+                // The port leads elsewhere from now on; a program of Windows
+                // 98 that has it open keeps its line until it closes the port.
+                const unsigned port = unsigned(request.value - 1);
+                const std::string name = "NEO98_COM" + std::to_string(request.value);
+                if (!session.serial.Attach(port, request.path.c_str()))
+                {
+                    WindowShell::Notice("Serial port", ("COM" + std::to_string(request.value) + " is in use by a program in Windows 98. "
+                                                        "Close the program, then choose again.").c_str());
+                    continue;
+                }
+                if (request.path.empty()) unsetenv(name.c_str());
+                else setenv(name.c_str(), request.path.c_str(), 1);
+                shell_state.com[port] = request.path;
+                printf("NEO98 HOST serial COM%d %s\n", request.value, request.path.empty() ? "not connected" : request.path.c_str());
+            }
             else if (request.action == Action::Edit)
             {
                 X86::Application::HostActivation(true);
@@ -1408,6 +1480,7 @@ int main(int argc, char **argv)
             }
         }
         shell_state.scale = scale; shell_state.fullscreen = fullscreen; shell_state.paused = paused; shell_state.online = online;
+        shell_state.wifi = wifi;
         shell_state.seamless = seamless_wanted; shell_state.seamless_taskbar = seamless_choice.taskbar;
         shell_state.seamless_icons = seamless_choice.icons;
         if (const auto now = std::chrono::steady_clock::now(); shell_state.game && now >= next_state_menu)
@@ -1601,7 +1674,7 @@ int main(int argc, char **argv)
     HostState::ProbeReport();
     seamless.Close();
     if (paused) pause_machine(false);
-    game.Keep(scale, fullscreen, online, seamless_wanted || fullscreen_from_seamless, seamless_choice);
+    game.Keep(scale, fullscreen, online, seamless_wanted || fullscreen_from_seamless, seamless_choice, wifi, shell_state.com);
     if (expired || !options.quiet) session.Describe();
     if (session.app->Status() == X86::Application::Exited || session.app->Status() == X86::Application::Failed)
     {

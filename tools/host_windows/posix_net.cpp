@@ -34,9 +34,17 @@
 #define EPFNOSUPPORT 203
 #endif
 
+extern "C"
+{
+// posix_serial.cpp
+int neo98_serial_ready(int fd, int in, int out);
+int neo98_serial_ioctl(int fd, unsigned long request, void *argument);
+}
+
 namespace
 {
 constexpr int SocketBase = 0x10000;
+constexpr int SerialBase = 0x8000; // the serial devices of posix_serial.cpp, up to the sockets
 constexpr int NonBlock = 0x4000000; // O_NONBLOCK of posix/fcntl.h
 // poll of posix/neo98_posix_net.h
 constexpr short PollIn = 0x001, PollPri = 0x002, PollOut = 0x004, PollErr = 0x008, PollHup = 0x010, PollNval = 0x020;
@@ -153,6 +161,12 @@ int Bytes(size_t bytes) { return bytes > 0x7fffffff ? 0x7fffffff : int(bytes); }
 // console by its key presses, a file always.
 short FileReady(int fd, short events)
 {
+    if (fd >= SerialBase)
+    {
+        const int ready = neo98_serial_ready(fd, events & PollIn, events & PollOut);
+        if (ready < 0) return PollNval;
+        return short((ready & 1 ? PollIn : 0) | (ready & 2 ? PollOut : 0) | (ready & 4 ? PollErr | PollHup : 0));
+    }
     const HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
     if (handle == INVALID_HANDLE_VALUE) return PollNval;
     short ready = events & PollOut;
@@ -556,7 +570,8 @@ int neo98_posix_ioctl(int fd, unsigned long request, void *argument)
 {
     if (fd < SocketBase)
     {
-        // The modem lines and the break of a serial device: none yet.
+        // The modem lines and the break of a serial device.
+        if (fd >= SerialBase) return neo98_serial_ioctl(fd, request, argument);
         errno = ENOTTY;
         return -1;
     }

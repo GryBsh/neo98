@@ -40,6 +40,8 @@ enum class Action
     SeamlessIcons,   // View > Desktop icons in the seamless view
     Update,          // Help > Check for updates ... (tools/host_update.h): what the title of the item says
     UpdateAutomatic, // Help > Install updates automatically; value 1 turns it on
+    Wifi,            // Network > Wireless networks in Windows 98 (tools/host_devices)
+    ComPort,         // Machine > Serial ports > COMn; value 1 to 4, path the endpoint (empty: none)
 };
 struct Request
 {
@@ -53,6 +55,8 @@ struct State
     unsigned scale = 1;
     bool fullscreen = false, paused = false, online = true;
     bool seamless = false, seamless_taskbar = false, seamless_icons = false;
+    bool wifi = false;   // Windows 98 sees the wireless adapter of the PC
+    std::string com[4];  // the endpoint of COM1 to COM4, empty without one (tools/host_comm.h)
     std::string cdrom;   // host path behind the CD-ROM drive, empty without one
     char cdrom_letter = 0;
     std::string drive_d; // host path behind D:, empty without one
@@ -78,7 +82,9 @@ struct State
                seamless == other.seamless && seamless_taskbar == other.seamless_taskbar && seamless_icons == other.seamless_icons &&
                cdrom == other.cdrom && cdrom_letter == other.cdrom_letter && drive_d == other.drive_d && game == other.game &&
                states_save == other.states_save && states_last == other.states_last && games == other.games &&
-               update == other.update && update_automatic == other.update_automatic && update_busy == other.update_busy;
+               update == other.update && update_automatic == other.update_automatic && update_busy == other.update_busy &&
+               wifi == other.wifi && com[0] == other.com[0] && com[1] == other.com[1] && com[2] == other.com[2] &&
+               com[3] == other.com[3];
     }
 };
 // The program has no console of its own (-mwindows). Started from a terminal

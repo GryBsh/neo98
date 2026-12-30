@@ -35,11 +35,19 @@ int neo98_net_close(int fd);
 long long neo98_net_read(int fd, void *data, size_t bytes);
 long long neo98_net_write(int fd, const void *data, size_t bytes);
 int neo98_net_fcntl(int fd, int command, long long argument);
+// posix_serial.cpp: a COM port of the PC or a named pipe as a serial device
+int neo98_serial_path(const char *path);
+int neo98_serial_open(const char *path);
+int neo98_serial_close(int fd);
+int neo98_serial_read(int fd, void *buffer, unsigned bytes);
+int neo98_serial_write(int fd, const void *buffer, unsigned bytes);
 }
 
 namespace
 {
 constexpr int SocketBase = 0x10000;
+// From here to the sockets: the serial devices of posix_serial.cpp.
+constexpr int SerialBase = 0x8000;
 constexpr unsigned long long EpochTicks = 116444736000000000ull;
 
 struct Stat // struct neo98_stat of posix/sys/stat.h
@@ -135,7 +143,7 @@ FILETIME FileTime(const timespec &time)
 }
 HANDLE Handle(int fd)
 {
-    if (fd < 0 || fd >= SocketBase) return INVALID_HANDLE_VALUE;
+    if (fd < 0 || fd >= SerialBase) return INVALID_HANDLE_VALUE;
     return reinterpret_cast<HANDLE>(_get_osfhandle(fd));
 }
 int Fail(DWORD error)
@@ -278,6 +286,8 @@ int open(const char *path, int flags, ...)
         va_end(arguments);
     }
     if (!path || !*path) { errno = ENOENT; return -1; }
+    // COM3 is no file in any folder: Windows keeps the name for the port.
+    if ((flags & _O_RDWR) && neo98_serial_path(path)) return neo98_serial_open(path);
     const std::wstring wide = WidePath(path);
     const bool writes = flags & (_O_WRONLY | _O_RDWR | _O_APPEND);
     const DWORD access = flags & _O_RDWR ? GENERIC_READ | GENERIC_WRITE : flags & _O_WRONLY ? GENERIC_WRITE | FILE_READ_ATTRIBUTES : GENERIC_READ;
@@ -316,18 +326,21 @@ int open(const char *path, int flags, ...)
 int close(int fd)
 {
     if (fd >= SocketBase) return neo98_net_close(fd);
+    if (fd >= SerialBase) return neo98_serial_close(fd);
     if (fd < 0) { errno = EBADF; return -1; }
     return _close(fd);
 }
 int read(int fd, void *buffer, unsigned bytes)
 {
     if (fd >= SocketBase) return (int)neo98_net_read(fd, buffer, bytes);
+    if (fd >= SerialBase) return neo98_serial_read(fd, buffer, bytes);
     if (fd < 0) { errno = EBADF; return -1; }
     return _read(fd, buffer, bytes);
 }
 int write(int fd, const void *buffer, unsigned bytes)
 {
     if (fd >= SocketBase) return (int)neo98_net_write(fd, buffer, bytes);
+    if (fd >= SerialBase) return neo98_serial_write(fd, buffer, bytes);
     if (fd < 0) { errno = EBADF; return -1; }
     return _write(fd, buffer, bytes);
 }

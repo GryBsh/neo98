@@ -704,7 +704,4 @@ int neo98_posix_madvise(void *address, size_t bytes, int advice)
     }
     return 0;
 }
-// Serial devices: posix/termios.h.
-int neo98_posix_tcgetattr(int, void *) { errno = ENOTTY; return -1; }
-int neo98_posix_tcsetattr(int, int, const void *) { errno = ENOTTY; return -1; }
 } // extern "C"

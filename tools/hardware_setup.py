@@ -61,19 +61,27 @@ MARKS = 'System\\CurrentControlSet\\Control\\ASD\\Prob'
 LITERAL = r'"(?:[^"\\]|\\.)*"'
 
 
-def macros(text, darwin=sys.platform == 'darwin'):
+def macros(text, darwin=sys.platform == 'darwin', windows=sys.platform == 'win32'):
     """The strings of #define in the branch of src/neo98_hardware.h that the
-    host of this platform is built with (#if defined(__APPLE__) or #else)."""
+    host of this platform is built with (#if defined(__APPLE__), #elif
+    defined(_WIN32) or #else)."""
+    def holds(line):
+        return darwin if 'defined(__APPLE__)' in line else windows and not darwin if 'defined(_WIN32)' in line else True
+
+    # Per open #if: whether this branch counts, and whether one before it did.
     out, taken = {}, []
     for line in text.splitlines():
         line = line.strip()
         if line.startswith('#if'):
-            taken.append(darwin if 'defined(__APPLE__)' in line else True)
+            taken.append([holds(line), False])
+        elif line.startswith('#elif') and taken:
+            before = taken[-1][0] or taken[-1][1]
+            taken[-1] = [not before and holds(line), before]
         elif line.startswith('#else') and taken:
-            taken[-1] = not taken[-1]
+            taken[-1] = [not (taken[-1][0] or taken[-1][1]), True]
         elif line.startswith('#endif') and taken:
             taken.pop()
-        elif all(taken):
+        elif all(branch[0] for branch in taken):
             match = re.fullmatch(r'#define (\w+) (' + LITERAL + ')', line)
             if match:
                 out[match[1]] = match[2][1:-1]

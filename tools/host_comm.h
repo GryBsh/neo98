@@ -4,6 +4,8 @@
 // NEO98_COM4 (the host's option --com COM2=... sets the same variable).
 // tcp:HOST:PORT a TCP connection the host opens, bytes as they are
 // /dev/cu.NAME a serial device of the Mac, or the slave side of a pty
+// COM3 a COM port of a Windows PC, \\.\pipe\NAME a named pipe another
+// program of the PC serves (tools/host_windows/posix_serial.cpp)
 // The connection exists while a holder has the port open and is closed with
 // it: a server that serves one client sees the port being handed from one
 // program to the next. An endpoint that does not answer is a port with no

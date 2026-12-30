@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// The serial line settings of tools/host_comm.h. The Windows host has no
-// serial device behind them yet (posix_process.cpp answers ENOTTY); the TCP
-// endpoints of a COM port do not come through here.
+// The serial line settings of tools/host_comm.h, for a COM port of the PC
+// (tools/host_windows/posix_serial.cpp); a named pipe and the TCP endpoints
+// of a COM port have none.
 #pragma once
 #ifdef _WIN32
 #include "neo98_posix.h"

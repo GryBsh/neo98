@@ -244,6 +244,12 @@ def assemble(staging, out, programs, release):
     else:
         print('warning: no setup toolkit (tools/setup_toolkit.py); this package cannot install Windows 98', file=sys.stderr)
     setup_scripts(scripts)
+    # The programs of the devices service for Windows 98, which the host
+    # seeds into C: (tools/host_devices/service.h, SeedFiles).
+    from build_host_devices import FILES as device_files
+    (staging / 'host-devices').mkdir()
+    for name in device_files:
+        shutil.copy2(ROOT / 'build/host-devices' / name, staging / 'host-devices' / name)
     release_file(staging)
     updates = ('\nNeo98 looks for new versions on GitHub and installs them when it next starts;\n'
                'Help > Install updates automatically turns that off.\n' if published_version() else '')
