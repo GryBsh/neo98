@@ -5,6 +5,7 @@ from pathlib import Path
 import argparse
 import re
 import subprocess
+import sys
 import tempfile
 
 PATTERNS = [re.compile(pattern) for pattern in (
@@ -14,9 +15,15 @@ PATTERNS = [re.compile(pattern) for pattern in (
     rb'\b[BCDFGHJKMPQRTVWXY2346789]{5}(?:-[BCDFGHJKMPQRTVWXY2346789]{5}){4}\b')]
 
 
-# Fixed example text inside bundled third-party code, not a path of a machine:
-# the docstring of ntpath.splitroot in Python's standard library.
-HARMLESS = (b"/User" b"s/Barney') == ('C:', '/', 'User" b"s/Barney')",)
+# Fixed text inside bundled third-party code, not a path of the machine that
+# built the package: the docstring of ntpath.splitroot in Python's standard
+# library, and in the Windows toolkit of MSYS2 the drawings inside GTK, which
+# name the files their artists exported them from, and Python's record of the
+# account MSYS2 built it under.
+HARMLESS = (b"/User" b"s/Barney') == ('C:', '/', 'User" b"s/Barney')",
+            b'inkscape:export-filename="/ho' b'me/sam/dev/RESOURCES/gnome-icon-theme-symbolic/',
+            b'inkscape:export-filename="/ho' b'me/jimmac/Projects/gtk/',
+            b'"userbase": "C:/User' b's/runneradmin/.local"')
 MEDIA_FILES = {'mediactr.exe', 'mediactr.lnk', 'service.neo98'}
 # Runtime log text from host_media/service.h, compiled only with host media.
 # Unlike symbols, this string survives stripping on macOS and Linux.
@@ -39,6 +46,7 @@ def smoke_qemu(toolkit, seconds=3):
     from setup_toolkit import clean_env
     command = [toolkit / 'bin/qemu-system-i386', '-L', toolkit / 'share/qemu',
                '-M', 'pc', '-accel', 'tcg', '-display', 'none', '-nodefaults']
+    stopped = False
     with tempfile.TemporaryFile() as log:
         with subprocess.Popen(list(map(str, command)), stdout=log, stderr=log,
                               env=clean_env(toolkit)) as process:
@@ -48,6 +56,7 @@ def smoke_qemu(toolkit, seconds=3):
                 pass
             finally:
                 if process.poll() is None:
+                    stopped = True
                     process.terminate()
                     try:
                         process.wait(timeout=5)
@@ -56,7 +65,10 @@ def smoke_qemu(toolkit, seconds=3):
                         process.wait()
         log.seek(0)
         output = log.read().decode('utf-8', errors='replace')
-    if 'jit buffer' in output.lower() or process.returncode not in (0, -15):
+    # Windows has no signals: a program that is stopped ends with the code
+    # the one who stops it names, which Python makes 1.
+    ended = (0, -15, 1) if stopped and sys.platform == 'win32' else (0, -15)
+    if 'jit buffer' in output.lower() or process.returncode not in ended:
         raise RuntimeError(f'Toolkit QEMU TCG smoke test failed ({process.returncode}):\n{output}')
     print('Toolkit QEMU TCG smoke test: passed')
 

@@ -38,6 +38,8 @@ enum class Action
     Seamless,        // View > Seamless view (tools/host_windows/seamless.h)
     SeamlessTaskbar, // View > Windows 98 taskbar in the seamless view
     SeamlessIcons,   // View > Desktop icons in the seamless view
+    Update,          // Help > Check for updates ... (tools/host_update.h): what the title of the item says
+    UpdateAutomatic, // Help > Install updates automatically; value 1 turns it on
 };
 struct Request
 {
@@ -65,12 +67,18 @@ struct State
         bool operator==(const Game &other) const { return name == other.name && folder == other.folder && running == other.running; }
     };
     std::vector<Game> games;
+    // The title of the item for updates (tools/host_update.h); empty in a
+    // build that does not update itself, whose menu bar has no Help. Busy
+    // while the person waits for an answer.
+    std::string update;
+    bool update_automatic = true, update_busy = false;
     bool operator==(const State &other) const
     {
         return scale == other.scale && fullscreen == other.fullscreen && paused == other.paused && online == other.online &&
                seamless == other.seamless && seamless_taskbar == other.seamless_taskbar && seamless_icons == other.seamless_icons &&
                cdrom == other.cdrom && cdrom_letter == other.cdrom_letter && drive_d == other.drive_d && game == other.game &&
-               states_save == other.states_save && states_last == other.states_last && games == other.games;
+               states_save == other.states_save && states_last == other.states_last && games == other.games &&
+               update == other.update && update_automatic == other.update_automatic && update_busy == other.update_busy;
     }
 };
 // The program has no console of its own (-mwindows). Started from a terminal
@@ -124,8 +132,18 @@ bool SetClipboard(const char16_t *text, unsigned units, const unsigned char *dib
 // The host's own name for a menu item ("reboot", "scale2", "cdrom", ...), for
 // a script; `path` stands in for what the item's dialog would ask.
 bool Perform(const char *name, const char *path = nullptr);
+// The file or folder a person picks in the dialog of Windows over `owner` (an
+// HWND), UTF-8; empty when they close it. `kind` names the files that match
+// `patterns` ("*.iso;*.zip").
+std::string Choose(void *owner, const char *title, bool folder, const char *kind = nullptr, const char *patterns = nullptr);
 // A message of the host itself, over its window.
 void Notice(const char *title, const char *message);
+// A question with up to three buttons over the window, the first one the
+// default; `answer` gets the number of the button before Ask returns. Nobody
+// is asked, and nothing answered, without a window.
+void Ask(const char *title, const char *message, const std::vector<std::string> &buttons, const std::function<void(int)> &answer);
+// A page (https) in the browser of the PC.
+void OpenPage(const char *address);
 // Queues a request the host makes itself (a file dropped on the window).
 void Post(const Request &request);
 }

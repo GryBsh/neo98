@@ -11,7 +11,7 @@ import argparse, hashlib, json, os, shutil, subprocess, sys, time
 from pathlib import Path
 sys.path[:0]=[str(Path(__file__).resolve().parent),str(Path(__file__).resolve().parents[1])]
 import neo98
-from native_app import ROOT
+from native_app import ROOT, without_unicorn
 from ui_clipboard_test_support import fixture
 
 def main():
@@ -28,7 +28,7 @@ def main():
   samples=[]
   for n in range(3):
    log=out/f'{a.name}-{n}.log'
-   env=dict(neo98.tool_environment(),SDL_VIDEODRIVER='dummy',SDL_AUDIODRIVER='dummy',NEO98_HOST_DEADLINE='45',NEO98_CPU='fex' if sys.platform == 'darwin' else 'native',NEO98_SETTINGS_DIR=str(out/'settings'),NEO98_LOG_DIR=str(out/'logs'))
+   env=dict(neo98.tool_environment(),SDL_VIDEODRIVER='dummy',SDL_AUDIODRIVER='dummy',NEO98_HOST_DEADLINE='45',NEO98_CPU='fex' if sys.platform == 'darwin' else 'native+hv' if sys.platform == 'win32' and without_unicorn() else 'native',NEO98_SETTINGS_DIR=str(out/'settings'),NEO98_LOG_DIR=str(out/'logs'))
    with log.open('w') as stream:
     before=__import__('test_support').children_cpu_seconds();started=time.monotonic()
     proc=subprocess.Popen([a.host,'-',ROOT/'build/generated/notepad-fixedsys.fnt','--exe','C:\\SCANCPU.EXE','--system-tree',private,'--drive-c',private,'--no-registry-file','--quiet'],stdout=stream,stderr=subprocess.STDOUT,env=env)

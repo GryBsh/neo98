@@ -7,10 +7,12 @@
     update_app.py clean   --app PACKAGE --release FILE --work FOLDER
 
 The host runs it with the Python of the setup toolkit (tools/host_update.h).
-PACKAGE is Neo98.app on the Mac, the AppImage file on Linux, or the unpacked
-folder of the Linux archive, which cannot replace itself. FILE is the
-release.json of the running package. Only the release workflow writes one, so
-nothing built from a checkout ever updates itself.
+PACKAGE is Neo98.app on the Mac, the AppImage file on Linux, the unpacked
+folder of the Linux archive, which cannot replace itself, or the folder of
+the Windows package. FILE is the release.json of the running package. Only
+the release workflow writes one, so nothing built from a checkout ever
+updates itself. A release.json that names a `repository` (owner/name on
+GitHub: the Windows package of a fork) is updated from the releases there.
 
 check downloads latest.json of the newest release, and when that is newer the
 package it names. The package is unpacked into FOLDER, verified, and started
@@ -32,8 +34,15 @@ What is known stands in FOLDER/status, one `name = value` per line:
     error      what went wrong this time
 
 The Mac app has to carry the Developer ID signature of the team that signed
-the running app. The Linux packages are not signed: there the checksum from
-latest.json and the connection to GitHub are what is checked.
+the running app. The Linux and Windows packages are not signed: there the
+checksum from latest.json and the connection to GitHub are what is checked.
+
+The Windows package is a zip of the folder Neo98. Windows lets nobody
+replace a file a running program was loaded from, but it lets them move it
+within its disk: install moves the files of the package (package-files.txt
+names them; what else a person keeps in the folder stays) into the subfolder
+.previous and the new ones into their places, and moves them back when a
+step fails. clean removes .previous once no program of it runs any more.
 
 The exit code is 0 when the command ran, 1 when it could not do its work and
 3 when another process has the folder. Standard library only.
@@ -41,7 +50,12 @@ The exit code is 0 when the command ran, 1 when it could not do its work and
 from __future__ import annotations
 
 import argparse
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    # Windows: msvcrt locks a byte of the file instead.
+    fcntl = None
+    import msvcrt
 import hashlib
 import json
 import os
@@ -57,17 +71,25 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 
 REPOSITORY = 'https://github.com/horvath456/neo98'
 FEED = REPOSITORY + '/releases/latest/download'
 FORMAT = 1
 IDENTIFIER = 'at.andreas-horvath.neo98'
-PACKAGES = {'macos-arm64': 'Neo98.dmg', 'linux-x64': 'Neo98-x86_64.AppImage'}
+PACKAGES = {'macos-arm64': 'Neo98.dmg', 'linux-x64': 'Neo98-x86_64.AppImage', 'windows-x64': 'Neo98-windows-x64.zip'}
 INTERVAL = 20 * 3600
 # How long an install waits for a look that a Neo98 left behind when it ended.
 PATIENCE = 5
 LARGEST = 1 << 30
 MACOS = sys.platform == 'darwin'
+WINDOWS = sys.platform == 'win32'
+# The Windows package: its folder in the zip, its program, and where install
+# keeps the new and the replaced files inside the installed folder.
+FOLDER, PROGRAM, INCOMING, REPLACED = 'Neo98', 'Neo98.exe', '.update', '.previous'
+# The files of a Windows package, one path per line: an update moves these
+# and nothing else a person keeps in the folder.
+MANIFEST = 'package-files.txt'
 # What stays known when a prepared package is dropped.
 KEPT = ('checked', 'failed', 'why', 'previous')
 # Where the certificate authorities are when the bundled OpenSSL, built for
@@ -98,7 +120,7 @@ def newer(version, than):
 def read_status(work):
     status = {}
     try:
-        text = (work / 'status').read_text()
+        text = (work / 'status').read_text(encoding='utf-8')
     except (OSError, UnicodeDecodeError):
         return status
     for line in text.splitlines():
@@ -112,7 +134,7 @@ def write_status(work, status):
     text = ''.join(f'{name} = {" ".join(str(value).splitlines())}\n' for name, value in sorted(status.items())
                    if value not in (None, ''))
     temporary = work / f'status.{os.getpid()}'
-    temporary.write_text(text)
+    temporary.write_text(text, encoding='utf-8')
     temporary.replace(work / 'status')
 
 
@@ -124,10 +146,15 @@ def remove(path):
     """A file or a folder, also one with folders somebody made read-only."""
     path = Path(path)
     if path.is_symlink() or path.is_file():
+        if WINDOWS:
+            os.chmod(path, stat.S_IWRITE)
         path.unlink()
     elif path.is_dir():
-        for folder, _, _ in os.walk(path):
+        for folder, _, files in os.walk(path):
             os.chmod(folder, 0o755)
+            # Windows deletes no file that is marked read-only.
+            for name in files if WINDOWS else ():
+                os.chmod(os.path.join(folder, name), stat.S_IWRITE)
         shutil.rmtree(path)
 
 
@@ -196,9 +223,22 @@ def package_of(latest, platform):
     return entry
 
 
-def package_address(feed, version, name):
+def repository_of(release):
+    """Where the releases of the running package are: the repository its
+    release.json names, else REPOSITORY."""
+    name = release.get('repository')
+    if (isinstance(name, str) and re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}', name)):
+        return 'https://github.com/' + name
+    return REPOSITORY
+
+
+def feed_of(repository):
+    return repository + '/releases/latest/download'
+
+
+def package_address(feed, version, name, repository=REPOSITORY):
     # The files of exactly this release: "latest" may have moved on meanwhile.
-    return f'{REPOSITORY}/releases/download/v{version}/{name}' if feed == FEED else f'{feed}/{name}'
+    return f'{repository}/releases/download/v{version}/{name}' if feed == feed_of(repository) else f'{feed}/{name}'
 
 
 def download(address, target, entry):
@@ -242,8 +282,24 @@ def is_appimage(path):
     return head[:4] == b'\x7fELF' and head[8:11] == b'AI\x02'
 
 
+def writable(folder):
+    """Whether a file can be made in a folder. Windows answers os.access by
+    the read-only mark alone, which says nothing of a folder's permissions."""
+    probe = folder / f'.neo98-write-test-{os.getpid()}'
+    try:
+        probe.write_bytes(b'')
+        probe.unlink()
+    except OSError:
+        return False
+    return True
+
+
 def why_not(app, platform):
     """Why this copy cannot be exchanged for another, as a sentence; '' when it can."""
+    if platform == 'windows-x64':
+        if not (app / PROGRAM).is_file() or listed(app) is None:
+            return 'Only the unpacked Windows package of Neo98 can update itself.'
+        return '' if writable(app) else f'You may not change the folder {app}.'
     if platform == 'macos-arm64':
         # Started from the disk image, or from the Downloads folder, which
         # macOS shows a new app only through a read-only copy.
@@ -392,11 +448,126 @@ def install_image(new, app):
     return previous
 
 
+# --- Windows: the files of one folder for those of another ---------------------
+
+def unpack_folder(package, folder, version):
+    """The folder Neo98 out of the zip. Nothing of it may lie outside."""
+    new = folder / FOLDER
+    try:
+        with zipfile.ZipFile(package) as archive:
+            items = archive.infolist()
+            if sum(item.file_size for item in items) > 8 * LARGEST:
+                raise Problem('The download is damaged: it unpacks to too much.')
+            for item in items:
+                parts = item.filename.split('/')
+                if (parts[0] != FOLDER or '\\' in item.filename or ':' in item.filename or
+                        any(part in ('', '.', '..') for part in parts[1:-1]) or parts[-1] in ('.', '..') or
+                        stat.S_ISLNK(item.external_attr >> 16)):
+                    raise Problem('The download is damaged: it holds an unsafe path.')
+            archive.extractall(folder)
+    except (zipfile.BadZipFile, EOFError, NotImplementedError, RuntimeError, ValueError):
+        raise Problem('The download is damaged: it cannot be unpacked.')
+    try:
+        release = json.loads((new / 'release.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        release = {}
+    if not isinstance(release, dict) or release.get('version') != version or release.get('platform') != 'windows-x64':
+        raise Problem('The download holds another version than announced.')
+    if not (new / PROGRAM).is_file() or listed(new) is None:
+        raise Problem('The download is damaged: it holds no program.')
+    return new
+
+
+def listed(folder):
+    """The files a Windows package calls its own, as paths from its folder;
+    None for a folder without the list."""
+    try:
+        text = (folder / MANIFEST).read_text(encoding='utf-8')
+    except (OSError, UnicodeDecodeError):
+        return None
+    names = []
+    for line in text.splitlines():
+        parts = line.split('/')
+        if (line and '\\' not in line and ':' not in line and parts[0] not in (INCOMING, REPLACED) and
+                not any(part in ('', '.', '..') for part in parts)):
+            names.append(Path(*parts))
+    return names
+
+
+def same(one, other):
+    """Whether two paths name one place, however Windows spells them."""
+    return os.path.normcase(os.path.normpath(one)) == os.path.normcase(os.path.normpath(other))
+
+
+def files_of(folder):
+    """Every file below a folder, as its path from there."""
+    return sorted(path.relative_to(folder) for path in folder.rglob('*') if path.is_file())
+
+
+def tree_checksum(folder):
+    """One checksum of the names and contents of all files of a folder."""
+    digest = hashlib.sha256()
+    for name in files_of(folder):
+        digest.update(f'{name.as_posix()}\0{checksum(folder / name)}\n'.encode())
+    return digest.hexdigest()
+
+
+def install_folder(new, app, expected):
+    """Exchange the files of the installed folder for the new ones. What ran
+    until now lies in its subfolder .previous afterwards."""
+    incoming, previous = app / INCOMING, app / REPLACED
+    remove(incoming)
+    remove(previous)
+    moved = []
+
+    def move(source, target):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(source, target)
+        moved.append((source, target))
+
+    try:
+        # Beside the old files first: a move within one disk is one step, and
+        # the only thing Windows allows with the file of a running program.
+        shutil.copytree(new, incoming)
+        if tree_checksum(incoming) != expected:
+            raise Problem('The new version could not be copied.')
+        for name in listed(app) or ():
+            if (app / name).is_file():
+                move(app / name, previous / name)
+        for name in files_of(incoming):
+            # A file of the person's own under the name of a new one.
+            if (app / name).is_file():
+                move(app / name, previous / name)
+            move(incoming / name, app / name)
+    except BaseException:
+        for source, target in reversed(moved):
+            try:
+                source.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(target, source)
+            except OSError:
+                pass
+        for folder in (incoming, previous):
+            try:
+                remove(folder)
+            except OSError:
+                pass
+        raise
+    # What is left of the old layout: folders without files.
+    for folder, _, _ in os.walk(app, topdown=False):
+        if not same(folder, app) and REPLACED not in Path(os.path.relpath(folder, app)).parts:
+            try:
+                os.rmdir(folder)
+            except OSError:
+                pass
+    remove(new)
+    return previous
+
+
 # --- The commands -------------------------------------------------------------
 
 def starts(new, platform, version):
     """Whether the new version runs on this system at all: it says its number."""
-    program = new / 'Contents/MacOS/Neo98' if platform == 'macos-arm64' else new
+    program = new / 'Contents/MacOS/Neo98' if platform == 'macos-arm64' else new / PROGRAM if platform == 'windows-x64' else new
     env = {name: value for name, value in os.environ.items()
            if not name.startswith('NEO98_') and name not in ('APPIMAGE', 'APPDIR', 'ARGV0', 'OWD')}
     try:
@@ -431,6 +602,13 @@ def clean(arguments, status):
                 path.parent == arguments.app.parent and path.name in (f'.{arguments.app.name}.previous',
                                                                       f'.{arguments.app.name}.update')):
             remove(path)
+        elif same(path, arguments.app / REPLACED):
+            try:
+                remove(path)
+            except OSError:
+                # A program of the version before still runs, and Windows
+                # keeps its files: the next look tries again.
+                status['previous'] = previous
     remove(arguments.work / 'previous')
     return status
 
@@ -455,7 +633,7 @@ def check(arguments, release):
     version = latest['version']
     if not arguments.force and version == arguments.skip:
         return forget(work, status)
-    found = {'checked': now, 'version': version, 'page': f'{REPOSITORY}/releases/tag/v{version}'}
+    found = {'checked': now, 'version': version, 'page': f'{arguments.repository}/releases/tag/v{version}'}
     engines = entry.get('states') if isinstance(entry.get('states'), dict) else {}
     found |= {f'states.{kind}': engine for kind, engine in engines.items()
               if re.fullmatch(r'[a-z-]{1,20}', str(kind)) and isinstance(engine, str)}
@@ -471,11 +649,16 @@ def check(arguments, release):
     folder.mkdir()
     try:
         package = folder / entry['file']
-        download(package_address(arguments.feed, version, entry['file']), package, entry)
+        download(package_address(arguments.feed, version, entry['file'], arguments.repository), package, entry)
+        tree = ''
         if platform == 'macos-arm64':
             new = unpack_image(package, folder)
             package.unlink()
             verify_app(new, app, version)
+        elif platform == 'windows-x64':
+            new = unpack_folder(package, folder, version)
+            package.unlink()
+            tree = tree_checksum(new)
         else:
             new = package
             new.chmod(0o755)
@@ -487,7 +670,7 @@ def check(arguments, release):
         final = not str(problem).startswith(('The download failed', 'There is not enough'))
         return forget(work, status) | {'error': str(problem)} | (
             found | {'state': 'available', 'reason': str(problem), 'failed': version, 'why': str(problem)} if final else {})
-    return forget_failure(status) | found | {'state': 'ready', 'file': new, 'sha256': entry['sha256']}
+    return forget_failure(status) | found | {'state': 'ready', 'file': new, 'sha256': entry['sha256'], 'tree': tree}
 
 
 def install(arguments, release):
@@ -502,6 +685,10 @@ def install(arguments, release):
         if platform == 'macos-arm64':
             verify_app(new, app, version)
             previous = install_app(new, app, work)
+        elif platform == 'windows-x64':
+            if not status.get('tree') or tree_checksum(new) != status['tree']:
+                raise Problem('The prepared update is damaged.')
+            previous = install_folder(new, app, status['tree'])
         else:
             if checksum(new) != status.get('sha256'):
                 raise Problem('The prepared update is damaged.')
@@ -520,21 +707,30 @@ def main(argv=None):
     parser.add_argument('--app', type=Path, required=True)
     parser.add_argument('--release', type=Path, required=True)
     parser.add_argument('--work', type=Path, required=True)
-    parser.add_argument('--feed', default=FEED, help='another place of latest.json and the packages (tests)')
+    parser.add_argument('--feed', help='another place of latest.json and the packages (tests)')
     parser.add_argument('--skip', default='', metavar='VERSION', help='a release the person does not want')
     parser.add_argument('--force', action='store_true', help='ask now, also for a release that was skipped or failed')
     arguments = parser.parse_args(argv)
     arguments.app, arguments.work = arguments.app.resolve(), Path(os.path.abspath(arguments.work))
-    arguments.feed = arguments.feed.rstrip('/')
-    release = json.loads(arguments.release.read_text())
+    if WINDOWS:
+        # A path may hold what the code page of the PC cannot say.
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, 'reconfigure'):
+                stream.reconfigure(encoding='utf-8', errors='replace')
+    release = json.loads(arguments.release.read_text(encoding='utf-8'))
     if number(release.get('version')) is None or release.get('platform') not in PACKAGES:
         parser.error(f'{arguments.release} describes no release')
+    arguments.repository = repository_of(release)
+    arguments.feed = (arguments.feed or feed_of(arguments.repository)).rstrip('/')
     arguments.work.mkdir(parents=True, exist_ok=True)
     with (arguments.work / 'lock').open('w') as lock:
         until = time.monotonic() + (PATIENCE if arguments.command == 'install' else 0)
         while True:
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if fcntl:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                else:
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
                 break
             except OSError:
                 if time.monotonic() >= until:

@@ -191,8 +191,9 @@ class Desktop:
         self.process = self.pid = None
         self.code = None
 
-    def start(self, command, log, environment=None):
-        """Starts `command` on the desktop; its output goes to the open file `log`."""
+    def start(self, command, log, environment=None, input=None):
+        """Starts `command` on the desktop; its output goes to the open file
+        `log`, and the open file `input` is its standard input."""
         import msvcrt
         handle = msvcrt.get_osfhandle(log.fileno())
         os.set_handle_inheritable(handle, True)
@@ -201,6 +202,9 @@ class Desktop:
         info.lpDesktop = 'WinSta0\\' + self.name
         info.dwFlags = 0x100  # STARTF_USESTDHANDLES
         info.hStdOutput = info.hStdError = handle
+        if input is not None:
+            info.hStdInput = msvcrt.get_osfhandle(input.fileno())
+            os.set_handle_inheritable(info.hStdInput, True)
         made = PROCESS_INFORMATION()
         line = ctypes.create_unicode_buffer(subprocess.list2cmdline([os.path.abspath(command[0]), *map(str, command[1:])]))
         block = None

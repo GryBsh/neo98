@@ -68,7 +68,7 @@ def unicorn_library():
     warm tree and builds itself in a fresh checkout. Python tools that
     `import unicorn` keep using the pip package.
     """
-    if native_x64():
+    if without_unicorn():
         return None
     from build_unicorn_host import library
     if windows_x64():
@@ -93,11 +93,20 @@ def windows_x64():
 WINDOWS_PROCESSOR_ENGINES = ('native', 'hv', 'native+hv')
 
 
+def without_unicorn():
+    """Whether the runtime is built without Unicorn: always on Linux x64,
+    whose native engine runs everything, and on Windows x64 with
+    NEO98_WITH_UNICORN=0. The programs of the Windows package are built so
+    (tools/windows_app.py): they have the two engines of the PC and say so
+    where Windows lacks the hypervisor (tools/host_windows/engines.h)."""
+    return native_x64() or (windows_x64() and os.environ.get('NEO98_WITH_UNICORN') == '0')
+
+
 def windows_hypervisor():
     """Whether this Windows offers its hypervisor to a program: the feature
     "Windows Hypervisor Platform" is turned on. The host asks the same way
     (tools/host_windows/hv_cpu.cpp, WindowsHypervisorUsable)."""
-    if not windows_x64():
+    if not windows_x64() or os.environ.get('NEO98_HYPERVISOR') == '0':
         return False
     import ctypes
     try:
@@ -274,13 +283,14 @@ def engine_runtime(binary, library, linked=None):
     Unicorn DLL, which has no rpath to be found by. `linked` is the file a
     link has just written and not yet given the name `binary`, which on a
     first build is the only one there is."""
-    if not windows_x64() or library is None:
+    if not windows_x64():
         return
-    source, target = library.parent / 'libunicorn.dll', Path(binary).parent / 'libunicorn.dll'
-    if not target.is_file() or target.read_bytes() != source.read_bytes():
-        temporary = target.parent / f'.{os.getpid()}.libunicorn.dll'
-        shutil.copyfile(source, temporary)
-        put_program(temporary, target)
+    if library is not None:
+        source, target = library.parent / 'libunicorn.dll', Path(binary).parent / 'libunicorn.dll'
+        if not target.is_file() or target.read_bytes() != source.read_bytes():
+            temporary = target.parent / f'.{os.getpid()}.libunicorn.dll'
+            shutil.copyfile(source, temporary)
+            put_program(temporary, target)
     windows_dependencies(binary, image=linked)
 
 
@@ -347,8 +357,9 @@ def build_windows_host(name, replaced, sanitized):
     """The window host of Windows, tools/neo98_windows.cpp: the runtime of
     build_fast with SDL2 and the Win32 part of the window
     (tools/host_windows/window_shell.cpp, the window of the saved states,
-    tools/host_windows/state_window.cpp, and the windows of the seamless
-    view, tools/host_windows/seamless_shell.cpp), which is compiled without
+    tools/host_windows/state_window.cpp, the windows of the seamless view,
+    tools/host_windows/seamless_shell.cpp, and the window of setup,
+    tools/host_windows/setup_window.cpp), which is compiled without
     the POSIX layer. docs/WINDOWS-HOST.md."""
     host_layer_config()
     if sanitized:
@@ -356,7 +367,7 @@ def build_windows_host(name, replaced, sanitized):
     from native_build import compile_objects
     cflags, library, runtime = windows_sdl()
     # zlib packs the machine of a saved state (tools/host_savestate.h).
-    libraries = [str(library), '-mwindows', '-lole32', '-luuid', '-lgdiplus', '-ldwmapi', '-lz']
+    libraries = [str(library), '-mwindows', '-lole32', '-luuid', '-lgdiplus', '-ldwmapi', '-lcomctl32', '-lz']
     # As on Linux: Vulkan unless NEO98_WITH_VULKAN=0 (--gpu none).
     with_vulkan = os.environ.get('NEO98_WITH_VULKAN', '1') == '1'
     if with_vulkan:
@@ -373,7 +384,7 @@ def build_windows_host(name, replaced, sanitized):
         libraries.append(str(loader))
         runtime = [*runtime, shaderc]
     shell = compile_objects(ROOT, [ROOT / 'tools/host_windows/window_shell.cpp', ROOT / 'tools/host_windows/state_window.cpp',
-                                   ROOT / 'tools/host_windows/seamless_shell.cpp'],
+                                   ROOT / 'tools/host_windows/seamless_shell.cpp', ROOT / 'tools/host_windows/setup_window.cpp'],
                             ['-std=c++17', '-O2', '-g', '-D_WIN32_WINNT=0x0A00', '--no-default-config', *cflags],
                             neo98.tool_environment(), ROOT / 'build/native-app/object-cache-fast')
     # MS-DOS programs, as in the Linux host: the provider is linked in, and
@@ -704,14 +715,15 @@ def engine_link_extra():
 def runtime_names(names):
     """The runtime sources of names a test links on this platform: all of
     them, but on Linux x64, where the runtime runs x86 code on the native CPU,
-    without the Unicorn provider."""
-    return [name for name in names if not (native_x64() and name == 'x86_cpu_unicorn')]
+    and in a Windows build without Unicorn (without_unicorn), without the
+    Unicorn provider."""
+    return [name for name in names if not (without_unicorn() and name == 'x86_cpu_unicorn')]
 
 
 def engine_flags():
     """The compile flags a test adds when it compiles runtime sources of its
     own: on Linux x64 the runtime has no Unicorn."""
-    return ['-DNEO98_NO_UNICORN'] if native_x64() else []
+    return ['-DNEO98_NO_UNICORN'] if without_unicorn() else []
 
 
 def unicorn_link(library):
@@ -724,7 +736,7 @@ def unicorn_link(library):
         # The tests name the library of the Python package of the other
         # systems; here it is the one the hosts link.
         library = unicorn_library()
-        return [str(library), *engine_link_flags(library)]
+        return [*([str(library)] if library else []), *engine_link_flags(library)]
     return [str(library), '-Wl,-rpath,' + str(Path(library).parent)]
 
 
@@ -834,9 +846,10 @@ if windows_x64():
     # As on Linux x86-64 below: the chain of a waiting thread follows the
     # frame pointers of its host stack, which x86-64 drops at -O2.
     FAST_FLAGS += ['-fno-omit-frame-pointer', '-mno-omit-leaf-frame-pointer']
-if native_x64():
+if without_unicorn():
     FLAGS += ['-DNEO98_NO_UNICORN']
     FAST_FLAGS += ['-DNEO98_NO_UNICORN']
+if native_x64():
     # The chain of a waiting thread (MachineState::Chains, the step
     # wstate=chains) follows the frame pointers of its host stack, which
     # ARM64 always keeps and x86-64 drops at -O2.
@@ -1136,7 +1149,7 @@ def build_host(source='neo98_host.cpp', name='neo98-host', replaced=None, saniti
         neo98.dialog_assets(); neo98.registry_assets()
         comparison_assets()
         neo98.message_table_assets()
-    if not native_x64():
+    if not without_unicorn():
         # src/x86_cpu_unicorn.cpp includes the pinned Unicorn headers; a
         # fresh checkout has to import them before the first compile.
         from unicorn_dependencies import ensure

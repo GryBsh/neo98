@@ -2,11 +2,29 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Import a Win98 folder or ZIP (tools/win98_import.py), or run the existing ISO installer."""
 import argparse
+import io
 from pathlib import Path
 import sys
+import threading
+import _thread
 import zipfile
 import win98_source
 from win98_import import REQUIRED, import_machine, stop_on_terminate, validate
+
+
+def cancel_on_stdin(stream):
+    """Windows has no SIGTERM to send to a program without a console. The
+    setup window there keeps standard input open after the product key: a
+    further line, or its end (the window is gone), is Cancel. It arrives as
+    the KeyboardInterrupt that SIGTERM and Ctrl+C give, so setup takes away
+    what it had begun."""
+    def watch():
+        try:
+            stream.readline()
+        except (OSError, ValueError):
+            pass
+        _thread.interrupt_main()
+    threading.Thread(target=watch, daemon=True).start()
 
 
 def main(argv=None):
@@ -16,8 +34,15 @@ def main(argv=None):
     parser.add_argument('--target', type=Path)
     parser.add_argument('--work', type=Path)
     parser.add_argument('--preview', type=Path)
+    parser.add_argument('--cancel-stdin', action='store_true',
+                        help='after the product key, a line or the end of standard input cancels')
     args = parser.parse_args(argv)
     try:
+        if args.cancel_stdin:
+            # The key is the first line, also when this run needs none.
+            given, key = sys.stdin, sys.stdin.readline()
+            sys.stdin = io.StringIO(key)
+            cancel_on_stdin(given)
         if args.mode == 'auto':
             args.mode = ('import' if args.source.is_dir() or
                          (args.source.suffix.lower() == '.zip' and

@@ -32,6 +32,12 @@ inline bool Perform(const char *name, const char *path)
 // A message of the host itself, as the saved states have them
 // (tools/host_states_linux.h).
 inline void Notice(const char *title, const char *message) { WindowShell::Notice(title, message); }
+// The questions of an update and its page on GitHub (tools/host_update.h).
+inline void Ask(const char *title, const char *message, const std::vector<std::string> &buttons, const std::function<void(int)> &answer)
+{
+    WindowShell::Ask(title, message, buttons, answer);
+}
+inline void OpenPage(const char *address) { WindowShell::OpenPage(address); }
 }
 namespace LinuxGtk
 {

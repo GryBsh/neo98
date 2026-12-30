@@ -103,6 +103,16 @@ int main(int argc, char **argv)
     unsetenv("TEST_DO");
     setenv("TEST_LOOP", "0", 1);
     const std::string program = HostSettings::Executable();
+#ifdef _WIN32
+    // As tools/neo98_windows.cpp does it: a new process this one waits for.
+    fflush(stdout);
+    HostUpdate::Leave();
+    pid_t child = 0;
+    if (posix_spawn(&child, program.c_str(), nullptr, nullptr, argv, environ))
+        return 1;
+    return HostUpdate::Wait(child);
+#else
     execv(program.c_str(), argv);
     return 1;
+#endif
 }

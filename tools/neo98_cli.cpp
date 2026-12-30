@@ -107,13 +107,20 @@ class Input
 }
 int main(int argc, char **argv)
 {
+#ifdef _WIN32
+    // In a package, the machine the host's setup left (tools/host_setup_windows.h).
+    WindowsSetup::UseRemembered(argc, argv);
+#endif
     LinuxHost::Options options;
     if (!LinuxHost::Parse(argc, argv, options)) { LinuxHost::Help(false); return 2; }
     if (!options.state_save.empty() || !options.state_load.empty())
     { fprintf(stderr, "--state-save and --state-load are available in neo98-host only.\n"); return 2; }
     if (options.help) { LinuxHost::Help(false); return 0; }
     if (!options.load_state.empty()) { fprintf(stderr, "Saved states require the graphical host.\n"); return 2; }
-    for (int i = 1; i < argc; ++i) if (!strcmp(argv[i], "--setup-linux")) { fprintf(stderr, "Setup requires the graphical host.\n"); return 2; }
+    for (int i = 1; i < argc; ++i) if (!strcmp(argv[i], "--setup-linux") || !strcmp(argv[i], "--setup")) { fprintf(stderr, "Setup requires the graphical host.\n"); return 2; }
+#ifdef _WIN32
+    if (const std::string engines = WindowsEngines::Problem(); !engines.empty()) { fprintf(stderr, "%s\n", engines.c_str()); return 1; }
+#endif
     signal(SIGINT, Signal); signal(SIGTERM, Signal);
     LinuxHost::Session session(argc, argv, options);
     X86::Application::SetConsoleOutput(Output);

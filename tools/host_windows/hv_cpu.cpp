@@ -85,6 +85,12 @@ struct Api
     {
         if (tried) return usable;
         tried = true;
+        // For tests: as on a PC where the feature is off.
+        if (const char *given = getenv("NEO98_HYPERVISOR"); given && *given == '0')
+        {
+            failure = "NEO98_HYPERVISOR=0 turns it off";
+            return false;
+        }
         const HMODULE platform = LoadLibraryW(L"WinHvPlatform.dll"), emulation = LoadLibraryW(L"WinHvEmulation.dll");
         if (!platform || !emulation)
         {
@@ -1721,4 +1727,6 @@ struct Register
 // there and the feature is on. Asked before any engine exists, by the
 // registration of the direct engine too (NEO98_CPU=auto).
 bool WindowsHypervisorUsable() { return api.Load(); }
+// Why not, in the words of the check that failed.
+const char *WindowsHypervisorFailure() { return api.Load() ? "" : api.failure; }
 } // namespace X86

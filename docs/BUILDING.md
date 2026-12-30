@@ -211,7 +211,8 @@ the hosts need: `python3 tools/build_shaderc.py` and
 shaderc is licensed under Apache 2.0, which works with the GPL version 3 but
 not with version 2. The Linux version contains no Unicorn, the only part of
 Neo98 that is limited to the GPL version 2, so a Linux package with shaderc
-is distributed under the GPL version 3. The Mac app contains Unicorn and
+is distributed under the GPL version 3. The Windows package is built the
+same way, with shaderc and without Unicorn. The Mac app contains Unicorn and
 stays under version 2. Neo98's own license, GPL-2.0-or-later, allows both.
 
 ## Windows
@@ -219,11 +220,13 @@ stays under version 2. Neo98's own license, GPL-2.0-or-later, allows both.
 The Windows version is experimental. It is built with clang in the UCRT64
 environment of MSYS2. x86 code runs on the processor of the PC where
 Windows allows it and in Unicorn otherwise; 3D graphics use Vulkan as on
-Linux (`--gpu none` leaves them out).
+Linux (`--gpu none` leaves them out). The package of `neo98.py app` has no
+Unicorn and needs the Windows feature "Windows Hypervisor Platform".
 
 ```sh
 python neo98.py setup --iso 'D:\ISOs\Windows 98 Second Edition.iso'
 python neo98.py run
+python neo98.py app     # build/Neo98-windows-x64.zip, which runs without MSYS2
 ```
 
 [WINDOWS-HOST.md](WINDOWS-HOST.md) has the packages to install, the
@@ -260,7 +263,10 @@ Windows the same command builds nothing: it copies the programs and their
 DLLs out of MSYS2 ([WINDOWS-HOST.md](WINDOWS-HOST.md)).
 
 For a Linux release, run `python3 tools/make_release_assets.py --no-sources`,
-or `python3 tools/linux_app.py --release` for the package alone. Both release
+or `python3 tools/linux_app.py --release` for the package alone. On Windows
+the same command builds `Neo98-windows-x64.zip`, and
+`python tools/windows_app.py --release` the package alone
+([WINDOWS-HOST.md](WINDOWS-HOST.md#the-package)). Both release
 scripts leave Media Center out, even when `NEO98_WITH_HOST_MEDIA=1` is set.
 
 Without further settings the app is signed ad hoc, which is enough on your

@@ -5,7 +5,8 @@ MSYS2. This host is experimental and newer than the Linux one: the Windows
 98 desktop, its programs, MS-DOS programs, sound, networking, Direct3D on
 the graphics card, game machines with their saved states, the seamless
 view and the command-line host work ([What is missing](#what-is-missing)
-lists the rest).
+lists the rest). [The package](#the-package) is a folder that runs on a PC
+without MSYS2, installs Windows 98 in a window and keeps itself up to date.
 
 There are two programs, both in `build/native-app`:
 
@@ -102,6 +103,94 @@ build\setup-toolkit\python\bin\python.exe tools\setup_win98.py --user ^
 
 `--key-stdin` reads the product key from the first line of standard input.
 `NEO98_TOOLKIT` names a toolkit folder for any other Python.
+
+## The package
+
+```sh
+python neo98.py app     # build/Neo98-windows-x64/Neo98 and build/Neo98-windows-x64.zip
+```
+
+builds the two hosts and puts them into one folder with everything they
+need: `Neo98.exe` (the window host, without its debug information),
+`neo98-cli.exe`, the DLLs of MSYS2 they load, the setup toolkit in
+`toolkit`, the scripts of setup and of updates in `setup\tools`, and the
+license texts. The folder is 237 MB and its zip 84 MB. It starts from any
+place on a PC that has no MSYS2, and it holds no file of Windows 98.
+
+The two programs of the package are a build of their own, without Unicorn
+(`build\native-app\neo98-host-package.exe` and `neo98-cli-package.exe`,
+built with `NEO98_WITH_UNICORN=0`; [Licenses](#licenses-in-a-windows-build)
+says why). They have the two engines of the PC and nothing else, so they
+need the Windows feature "Windows Hypervisor Platform", which runs the
+16-bit code of Windows 98. Where Windows does not offer it, both programs
+say so when they start, before the setup window opens, and name the feature
+to turn on (`tools/host_windows/engines.h`); `NEO98_HYPERVISOR=0` makes a
+host behave as on such a PC. `neo98-host.exe` of a build from source keeps
+Unicorn and runs there.
+
+There is no installer: the zip is unpacked where the person wants the
+program, and nothing is written to the registry of the PC. What the program
+keeps is in the user folder, not beside it:
+
+| Folder | What is in it |
+| --- | --- |
+| `%APPDATA%\Neo98` | the settings, and `machine-path`, which names the Windows 98 folder |
+| `%LOCALAPPDATA%\Neo98\Machines\Windows98` | Windows 98 as setup installs it |
+| `%LOCALAPPDATA%\Neo98\Logs` | `host-session.log` of the last start and the one before |
+| `%LOCALAPPDATA%\Neo98\Updates` | a downloaded update until it is installed |
+| `%LOCALAPPDATA%\Neo98\Crash Reports`, `Print Output` | what a machine leaves outside drive C: |
+
+`NEO98_SETTINGS_DIR`, `NEO98_DATA_DIR` and `NEO98_LOG_DIR` name other
+folders. The host takes itself for a package when `setup\tools` lies beside
+it; a host in `build\native-app` keeps to `build\win98-c` and the folders
+of the checkout.
+
+### The first start
+
+The first start of `Neo98.exe` has no Windows 98 yet and opens the setup
+window. It takes one of three things:
+
+- a Windows 98 folder that setup made, on this PC or another: it is used
+  where it is
+- any other Windows 98 folder, or a ZIP archive of one: setup copies it to
+  the destination folder and completes the copy
+- a CD image of Windows 98 Second Edition (an ISO, also inside a ZIP or 7z
+  archive) with the product key: setup installs Windows 98 from it, which
+  takes about half an hour. The window shows the screen of Windows Setup
+  and the lines setup prints.
+
+The product key is typed into a field that does not show it. It goes to
+setup as the first line of its standard input and nowhere else: not into a
+command line, a log or a file other than the answer file setup deletes.
+Windows Setup refusing the key leaves the window open for another try.
+**Cancel** during a run asks setup to stop, which takes away what it began,
+and then closes the window; the program ends without a machine.
+
+When setup is done the host writes the folder into `machine-path` and goes
+on with the Windows 98 desktop. Every later start reads that file and asks
+nothing. `Neo98.exe --setup` opens the window again, for another machine or
+after the folder moved; `--drive-c` and `NEO98_WIN98_ROOT` name a folder for
+one start. `neo98-cli.exe` of the package uses the remembered folder too.
+`build\native-app\neo98-host.exe --setup` opens the same window from a
+checkout, with the Python of `build\setup-toolkit` or the one on the `PATH`.
+
+The window is `tools/host_windows/setup_window.cpp`; it starts
+`tools/linux_setup.py`, the script the Linux package uses, with the Python
+of the toolkit. `NEO98_SETUP_PYTHON` names another Python.
+
+### Updates
+
+A package the release workflow built knows its version (`release.json`)
+and keeps itself up to date as the Mac and Linux packages do
+([UPDATES.md](UPDATES.md)): it asks GitHub for the newest release, downloads
+and checks the zip in the background, and the next start exchanges the
+files of the package before Windows 98 boots. **Help → Check for updates …**
+asks now, and **Help → Install updates automatically** turns the daily look
+off. The folder of the package has to be one the person may write to. A
+package built with `python neo98.py app` has no version and never looks.
+
+The programs are not signed. Windows shows its SmartScreen warning the
+first time a downloaded `Neo98.exe` is started.
 
 ## Running
 
@@ -538,7 +627,7 @@ test that needs Windows 98 counts as such; started by itself
 (`build/analysis-venv/bin/python tools/test_NAME.py`) such a test takes
 `build/win98-c`. `tools/public_tests.json` lists under
 `windows-x64` the tests of what this host does not have (ARM64 programs,
-the host devices service, updates).
+the host devices service).
 
 The tests are written for macOS and Linux. What they take for granted there
 is given to them in one place each instead of in every test. What concerns
@@ -626,6 +715,28 @@ clicks with the mouse of the PC, the buttons of the taskbar and the menu
 of the notification icon are not part of the test. The host writes what
 its view holds to the file `NEO98_SEAMLESS_DUMP` names.
 
+### The package
+
+`tools/test_windows_setup.py` starts the host as the package has it, on
+such a desktop, with the settings and Windows 98 in the folder of the test.
+It works the setup window as a person does: it reads the controls, writes
+into the fields and presses the buttons. A folder without Windows 98 is
+refused, Cancel during an import leaves nothing behind, an import to the
+end leaves a machine the host starts, and the second start asks nothing. It
+installs nothing from a CD image, which takes half an hour and a product
+key. Its first check starts the program of the package, the one without
+Unicorn, with `NEO98_HYPERVISOR=0`: it names the Windows feature it needs
+and opens no setup window.
+
+`tools/test_update_app.py` runs the updater on Windows as on the other
+systems, with small stand-in packages; a stand-in for `python.exe` starts
+the Python of the test, because the helper is found beside the program.
+`tools/test_update_package.py build/Neo98-windows-x64.zip` updates the real
+package from its version to the next one, with a server on the PC in
+GitHub's place, and looks whether a file of the person in the folder is
+still there. It needs a package with a version:
+`NEO98_RELEASE_VERSION=0.0.1 python tools/windows_app.py --release`.
+
 ### Timed input
 
 The host tests drive the host with `NEO98_HOST_INPUT="seconds:action=value;..."`,
@@ -673,20 +784,26 @@ of MSYS2 write a path, it is the file of the PC when there is one.
   the state; a DOS game is saved everywhere. The menu items have no keys
   yet.
 - **Serial ports**, the hardware manager and the host devices service.
-- **An installer and updates.** There is no package; the host runs from
-  its build folder, and setup runs from the command line. The setup
-  toolkit is what a package would carry, but the host has no window yet
-  that asks for the CD image and the key and starts setup with it.
+- **Of the package:** it is a zip, not an installer: there is no entry in
+  the Start menu, no program to remove it, and `.exe` files and CD images
+  are not opened with it from Explorer. The programs are not signed, so
+  Windows asks before it starts a downloaded copy. The package has no
+  Unicorn and runs only where the Windows feature "Windows Hypervisor
+  Platform" is on. The Windows job of the release workflow
+  (`.github/workflows/release.yml`) is written like the two others and has
+  not built a release yet.
 - **Speed without the hypervisor.** Where the Windows feature "Windows
-  Hypervisor Platform" is off, everything runs in Unicorn, and the first
-  start of the desktop takes about half a minute on a current PC instead
-  of ten seconds.
-- **Some of the tests.** Of the 462 tests that need Windows 98, 402 pass
+  Hypervisor Platform" is off, everything runs in Unicorn in a build from
+  source, and the first start of the desktop takes about half a minute on
+  a current PC instead of ten seconds.
+- **Some of the tests.** Of the 463 tests that need Windows 98, 403 pass
   on the engines the host chooses by itself (`native+hv`, two at a time)
   and 39 need tools that are not in this tree: one pass over all of them
-  with the seamless view in the host, whose test is the one that came to
-  the 461 of before; `test_desktop_icon_mask_host.py` passes since the
-  host writes the mask of the view, and `test_process_legacy_native.py`
+  with the package in the tree, whose test of the setup window is the one
+  that came to the 462 of before. A second pass on a build without Unicorn
+  (`NEO98_WITH_UNICORN=0`), as the package has it, gives the same;
+  `test_desktop_icon_mask_host.py` passes since the host writes the mask
+  of the view, and `test_process_legacy_native.py`
   passes in one run of three (its program gives the guest a fixed number
   of turns). Of those 461, 401 passed
   with game machines and saved states in the host, whose two tests are the
@@ -732,14 +849,31 @@ one [BUILDING.md](BUILDING.md) describes for the other hosts:
 
 - Neo98 itself is GPL-2.0-or-later.
 - Unicorn (`libunicorn.dll`) is under the GPL version 2 only. The Windows
-  host contains it, like the Mac app and unlike the Linux package.
+  host of a build from source contains it, like the Mac app and unlike the
+  Linux package.
 - shaderc (`libshaderc_shared.dll`) is under Apache 2.0, which the Free
   Software Foundation counts as compatible with version 3 of the GPL and
   not with version 2. The Linux package ships it and is distributed under
   version 3, which it can be because it has no Unicorn.
 
-The host works without shaderc: it is opened by name only when a program
-brings a Direct3D 8 or 9 shader, and without the file those programs alone
-do not draw. So a distributed Windows build can leave the file out or
-ship it; which of the two a distributor needs is a question for them and
-not something this page settles.
+[The package](#the-package) goes the way of the Linux package: it ships
+shaderc and has no Unicorn. `tools/windows_app.py` builds its two programs
+with `NEO98_WITH_UNICORN=0`, which leaves `src/x86_cpu_unicorn.cpp` out
+and defines `NEO98_NO_UNICORN` as the Linux build does, takes no
+`libunicorn.dll`, and refuses a program in which it finds Unicorn. What
+that costs is the PC without the hypervisor, where the package does not
+run.
+
+[The package](#the-package) also carries programs and DLLs as MSYS2 built
+them: SDL and the Vulkan loader beside the hosts, and in the toolkit QEMU,
+mtools, cabextract, Tesseract and Python with what they load, about a
+hundred MSYS2 packages in all, most of them libraries of QEMU. Several are
+under the GPL or the LGPL. `LICENSES\msys2\PACKAGES.txt` in the package
+lists each with its version, the licence it names, its files and the source
+package MSYS2 built it from, by its address on the server of MSYS2
+(`https://repo.msys2.org/mingw/sources/`). A release has the same list
+beside the zip, `Neo98-windows-x64-sources.txt`, and its notes link to it;
+the source packages themselves, 1.3 GB together, stay on that server and
+are not copied into the release, so an address ends when MSYS2 removes that
+version. DOSBox Pure and the FreeDOS boot sector are built by Neo98 itself,
+from the sources the releases of the other systems publish.

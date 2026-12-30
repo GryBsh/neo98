@@ -27,7 +27,8 @@ what they saved in their own files are not affected.
 
 ## The menu
 
-On the Mac the two items are in the Neo98 menu, on Linux in the Help menu:
+On the Mac the two items are in the Neo98 menu, on Linux and Windows in the
+Help menu:
 
 - **Check for updates …** asks GitHub now. It becomes **Install Neo98 … …**
   when a version is ready, and **Download Neo98 … …** when this copy cannot
@@ -43,10 +44,11 @@ The signature is checked after the download and again right before the
 exchange. An app that was signed by nobody, such as one you built yourself,
 does not update.
 
-The Linux packages are not signed. There Neo98 checks the SHA-256 checksum
-from `latest.json` and relies on the encrypted connection to GitHub.
+The Linux packages and the Windows package are not signed. There Neo98
+checks the SHA-256 checksum from `latest.json` and relies on the encrypted
+connection to GitHub.
 
-On both systems the new version is started once with `--version` before it
+On all three systems the new version is started once with `--version` before it
 counts as ready, so a package that does not run on this computer is never
 installed. Older versions are never installed either.
 
@@ -59,7 +61,28 @@ Neo98 then only tells you about the new version, with a link to its page:
 - you may not change the folder the package is in
 - the Linux archive `Neo98-linux-x64.tar.gz`; only the AppImage can replace
   itself
+- the Windows folder is not the unpacked package: its list of files,
+  `package-files.txt`, is missing
 - the last try to install this version failed; the message says why
+
+## The Windows package
+
+The Windows package is a folder, and an update exchanges its files in place.
+`package-files.txt` in the folder lists what belongs to the package. The new
+version is copied into `.update` inside the folder, the listed files of the
+old version move to `.previous`, and the new ones move in. What else you keep
+in the folder stays where it is, a Windows 98 machine for example. When a
+file cannot be moved, everything goes back and the old version starts.
+
+Windows does not let go of a program that runs. The start that installs
+therefore ends once the files are exchanged and starts `Neo98.exe` again
+with the same arguments; a terminal that waited for the first one gets its
+prompt back early. `.previous` is removed by the new version; where a
+program of the old one still runs, at the next look.
+
+A Windows package asks the repository it was built in, which `release.json`
+names (`"repository": "owner/name"`), so a package from a fork finds the
+releases of that fork.
 
 ## Privacy
 
@@ -75,17 +98,18 @@ automatic, a version you skipped, and when you last said "Later". Delete it to
 start over.
 
 The folder `Updates` holds the prepared package and its state. On the Mac it is
-in `~/Library/Application Support/Neo98`, on Linux in `~/.cache/neo98`. The
-previous version is in `Updates/previous` on the Mac, and beside the AppImage
-under the name `.Neo98-x86_64.AppImage.previous` on Linux, until the new
-version removes it.
+in `~/Library/Application Support/Neo98`, on Linux in `~/.cache/neo98`, on
+Windows in `%LOCALAPPDATA%\Neo98`. The previous version is in
+`Updates/previous` on the Mac, beside the AppImage under the name
+`.Neo98-x86_64.AppImage.previous` on Linux, and in `.previous` inside the
+folder of the package on Windows, until the new version removes it.
 
 ## In the source
 
 | File | What it does |
 | --- | --- |
 | `tools/update_app.py` | asks, downloads, verifies and exchanges; runs with the Python in the package |
-| `tools/host_update.h` | decides when, at the start and in the main loop of both hosts |
+| `tools/host_update.h` | decides when, at the start and in the main loop of the hosts |
 | `tools/make_update_feed.py` | writes `latest.json` in the release workflow |
 | `tools/test_update_app.py` | tests both with small stand-in packages |
 | `tools/test_update_package.py` | updates a real package from one version to the next |

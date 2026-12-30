@@ -8,6 +8,7 @@
 #include <SDL_syswm.h>
 #include <windows.h>
 #include <shellapi.h>
+#include <commctrl.h>
 #include <shobjidl.h>
 #include <cstdio>
 #include <cstring>
@@ -27,10 +28,11 @@ enum : unsigned
     IdDriveD, IdCdromImage, IdCdromFolder, IdEject,
     IdNetwork,
     IdGameCreate, IdGameNone, IdStateSave, IdStateLoad, IdStates,
+    IdUpdate, IdUpdateAutomatic,
     IdGameFirst = 400, IdGameLast = 499,
 };
 HWND window = nullptr;
-HMENU bar = nullptr, games_menu = nullptr;
+HMENU bar = nullptr, games_menu = nullptr, help_menu = nullptr;
 WNDPROC previous = nullptr;
 std::deque<Request> requests;
 std::function<void()> before_menu;
@@ -54,7 +56,7 @@ std::string Narrow(const wchar_t *text)
     return narrow;
 }
 // The file or folder a person picks; empty when they close the dialog.
-std::string Pick(const wchar_t *title, bool folder, const COMDLG_FILTERSPEC *types, unsigned type_count)
+std::string Pick(const wchar_t *title, bool folder, const COMDLG_FILTERSPEC *types, unsigned type_count, HWND over = window)
 {
     std::string path;
     const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -66,7 +68,7 @@ std::string Pick(const wchar_t *title, bool folder, const COMDLG_FILTERSPEC *typ
         dialog->SetOptions(options | FOS_FORCEFILESYSTEM | (folder ? FOS_PICKFOLDERS : FOS_FILEMUSTEXIST));
         dialog->SetTitle(title);
         if (!folder && type_count) dialog->SetFileTypes(type_count, types);
-        if (SUCCEEDED(dialog->Show(window)))
+        if (SUCCEEDED(dialog->Show(over)))
         {
             IShellItem *item = nullptr;
             if (SUCCEEDED(dialog->GetResult(&item)))
@@ -131,6 +133,8 @@ bool Command(unsigned id, const char *path = nullptr)
     case IdCdromFolder: QueuePath(Action::InsertCdrom, path, L"Folder as CD-ROM", true); return true;
     case IdEject: Queue(Action::EjectCdrom); return true;
     case IdNetwork: Queue(Action::Network); return true;
+    case IdUpdate: Queue(Action::Update); return true;
+    case IdUpdateAutomatic: Queue(Action::UpdateAutomatic, !shown.update_automatic); return true;
     }
     return false;
 }
@@ -379,6 +383,20 @@ void Update(const State &state)
             AppendMenuW(games_menu, MF_STRING | (state.games[i].running ? MF_GRAYED : 0), IdGameFirst + unsigned(i), text.c_str());
         }
     }
+    // Help exists in a package that updates itself (tools/host_update.h).
+    if (!state.update.empty() && !help_menu)
+    {
+        help_menu = Popup(bar, L"&Help");
+        AppendMenuW(help_menu, MF_STRING, IdUpdate, L"Check for &updates \x2026");
+        AppendMenuW(help_menu, MF_STRING, IdUpdateAutomatic, L"Install updates &automatically");
+        DrawMenuBar(window);
+    }
+    if (help_menu)
+    {
+        SetText(IdUpdate, Wide(state.update));
+        EnableMenuItem(bar, IdUpdate, state.update_busy || state.update.empty() ? MF_GRAYED : MF_ENABLED);
+        CheckMenuItem(bar, IdUpdateAutomatic, state.update_automatic ? MF_CHECKED : MF_UNCHECKED);
+    }
     shown = state; shown_once = true;
     // Game machines are made from the normal machine, and only they have states.
     EnableMenuItem(bar, IdGameCreate, state.game ? MF_GRAYED : MF_ENABLED);
@@ -414,7 +432,7 @@ bool Perform(const char *name, const char *path)
         {"fullscreen", IdFullscreen}, {"seamless", IdSeamless}, {"seamless-taskbar", IdSeamlessTaskbar},
         {"seamless-icons", IdSeamlessIcons}, {"drive-d", IdDriveD}, {"cdrom", IdCdromImage}, {"eject", IdEject},
         {"network", IdNetwork}, {"game-create", IdGameCreate}, {"state-save", IdStateSave}, {"state-load", IdStateLoad},
-        {"states", IdStates}};
+        {"states", IdStates}, {"update", IdUpdate}, {"update-automatic", IdUpdateAutomatic}};
     // A game machine is named by its folder: the menu's items are numbered.
     if (name && !strcmp(name, "game-launch") && path && *path) { Queue(Action::GameLaunch, 0, path); return true; }
     for (const auto &item : items)
@@ -426,10 +444,45 @@ void Failure(const char *message)
     fprintf(stderr, "%s\n", message);
     if (!terminal) MessageBoxW(window, Wide(message).c_str(), L"Neo98", MB_OK | MB_ICONERROR);
 }
+std::string Choose(void *owner, const char *title, bool folder, const char *kind, const char *patterns)
+{
+    const std::wstring name = Wide(kind ? kind : ""), pattern = Wide(patterns ? patterns : "");
+    const COMDLG_FILTERSPEC types[] = {{name.c_str(), pattern.c_str()}, {L"All files", L"*.*"}};
+    return Pick(Wide(title).c_str(), folder, types, kind && patterns ? 2 : 0, static_cast<HWND>(owner));
+}
 void Notice(const char *title, const char *message)
 {
     fprintf(stderr, "NEO98 HOST notice %s: %s\n", title, message);
     if (window) MessageBoxW(window, Wide(message).c_str(), Wide(title).c_str(), MB_OK | MB_ICONINFORMATION);
+}
+void Ask(const char *title, const char *message, const std::vector<std::string> &buttons, const std::function<void(int)> &answer)
+{
+    if (!window || buttons.empty()) return;
+    // The person presses one of the buttons: the dialog has no close box,
+    // whose meaning would differ from question to question.
+    std::vector<std::wstring> labels;
+    for (const auto &button : buttons) labels.push_back(Wide(button));
+    std::vector<TASKDIALOG_BUTTON> list;
+    for (size_t i = 0; i < labels.size(); ++i) list.push_back({int(100 + i), labels[i].c_str()});
+    const std::wstring heading = Wide(title), text = Wide(message);
+    TASKDIALOGCONFIG config{};
+    config.cbSize = sizeof config;
+    config.hwndParent = window;
+    config.dwFlags = TDF_POSITION_RELATIVE_TO_WINDOW;
+    config.pszWindowTitle = L"Neo98";
+    config.pszMainInstruction = heading.c_str();
+    config.pszContent = text.c_str();
+    config.cButtons = UINT(list.size());
+    config.pButtons = list.data();
+    config.nDefaultButton = 100;
+    int pressed = 0;
+    if (SUCCEEDED(TaskDialogIndirect(&config, &pressed, nullptr, nullptr)) && pressed >= 100 && pressed < 100 + int(list.size()))
+        answer(pressed - 100);
+}
+void OpenPage(const char *address)
+{
+    if (!address || strncmp(address, "https://", 8)) return;
+    ShellExecuteW(window, L"open", Wide(address).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
 unsigned ClipboardSequence() { return GetClipboardSequenceNumber(); }

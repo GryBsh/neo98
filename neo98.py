@@ -571,10 +571,10 @@ def main():
         required = internal_commands.get(args.command)
         if required and not (ROOT / "tools" / required).is_file():
             parser.error(f"{args.command} is unavailable in the public release; it requires internal comparison tools")
-        if args.command in HOST_COMMANDS or (args.command == "app" and sys.platform.startswith("linux")):
+        if args.command in HOST_COMMANDS or (args.command == "app" and sys.platform.startswith(("linux", "win32"))):
             configure(args.target, args.gpu, cli=args.command in ("cli", "build-cli"))
         elif args.target != "auto" or args.gpu != "auto":
-            parser.error("--target and --gpu apply to build, run, host, build-cli, cli and the Linux app")
+            parser.error("--target and --gpu apply to build, run, host, build-cli, cli and the Linux and Windows app")
         if args.command == "setup":
             # Without --iso setup only completes a finished folder with the
             # steps a newer setup adds (tools/setup_win98.py, complete).
@@ -604,6 +604,10 @@ def main():
             if sys.platform.startswith("linux"):
                 if args.command == "dmg": raise RuntimeError("DMG is a macOS format. On Linux, use neo98.py app.")
                 return subprocess.call([str(analysis_python()), str(ROOT / "tools/linux_app.py"),
+                                        *(["--no-build"] if args.no_build else [])])
+            if sys.platform == "win32":
+                if args.command == "dmg": raise RuntimeError("DMG is a macOS format. On Windows, use neo98.py app.")
+                return subprocess.call([str(analysis_python()), str(ROOT / "tools/windows_app.py"),
                                         *(["--no-build"] if args.no_build else [])])
             # Runtime resources are imported only when the user runs setup.
             return subprocess.call([str(analysis_python()), str(ROOT / "tools/mac_app.py"), args.command,

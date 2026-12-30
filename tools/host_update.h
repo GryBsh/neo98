@@ -17,6 +17,10 @@
 // something runs. The same place tells of an update this copy cannot install.
 // Nothing here is active in a build from a checkout: only the packages of the
 // release workflow carry the release.json this looks for.
+// The Windows package (tools/windows_app.py) is a folder: release.json, the
+// toolkit and the helper lie beside Neo98.exe, and the helper exchanges the
+// files of the folder. Windows has no exec, so a start that goes on in
+// another version starts that one and ends.
 // updates.ini in the settings folder holds what the person chose:
 // automatic = 1       look for updates and install them
 // accept = 0.2.40     install this version, whatever it takes away
@@ -50,12 +54,18 @@ using Values = std::map<std::string, std::string>;
 
 // --- The package that runs ----------------------------------------------------
 // The folder with release.json, the toolkit's Python and the helper.
+#ifdef _WIN32
+inline std::string Prefix() { return HostSettings::Parent(HostSettings::Executable()); }
+#else
 inline std::string Prefix() { return HostSettings::Parent(HostSettings::Parent(HostSettings::Executable())); }
+#endif
 inline std::string ReleaseFile()
 {
 #ifdef __APPLE__
     const std::string contents = HostSettings::BundleContents();
     return contents.empty() ? std::string() : contents + "/Resources/release.json";
+#elif defined(_WIN32)
+    return Prefix() + "/release.json";
 #else
     return Prefix() + "/share/neo98/release.json";
 #endif
@@ -64,17 +74,22 @@ inline std::string Python()
 {
 #ifdef __APPLE__
     return HostSettings::BundleContents() + "/Resources/toolkit/python/bin/python3";
+#elif defined(_WIN32)
+    return Prefix() + "/toolkit/python/bin/python.exe";
 #else
     return Prefix() + "/lib/neo98/toolkit/python/bin/python3";
 #endif
 }
 inline std::string Script() { return HostSettings::Parent(ReleaseFile()) + "/setup/tools/update_app.py"; }
-// What a new version takes the place of: Neo98.app, the AppImage file, or the
-// folder of the Linux archive, which the helper leaves alone.
+// What a new version takes the place of: Neo98.app, the AppImage file, the
+// folder of the Linux archive, which the helper leaves alone, or the folder
+// of the Windows package.
 inline std::string Package()
 {
 #ifdef __APPLE__
     return HostSettings::Parent(HostSettings::BundleContents());
+#elif defined(_WIN32)
+    return Prefix();
 #else
     // Of the AppImage this program was started from, and of no other: a
     // terminal that is an AppImage hands its own variables on.
@@ -105,14 +120,22 @@ inline const std::string &Version()
 }
 inline bool Supported()
 {
+#ifdef _WIN32
+    // Windows tells a program by its name, not by a permission.
+    static const bool supported = !Version().empty() && !access(Python().c_str(), R_OK) && !access(Script().c_str(), R_OK);
+#else
     static const bool supported = !Version().empty() && !access(Python().c_str(), X_OK) && !access(Script().c_str(), R_OK);
+#endif
     return supported;
 }
 
 // --- What is known and what was chosen ------------------------------------------
 inline std::string Work()
 {
-#ifndef __APPLE__
+#ifdef _WIN32
+    if (const char *other = getenv("NEO98_SETTINGS_DIR"); !other || !*other)
+        return HostSettings::DataDirectory() + "/Updates";
+#elif !defined(__APPLE__)
     const char *other = getenv("NEO98_SETTINGS_DIR");
     if (!other || !*other)
     {
@@ -267,6 +290,9 @@ inline pid_t Spawn(const char *command, const std::vector<std::string> &options 
     posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
     posix_spawnattr_t attributes;
     posix_spawnattr_init(&attributes);
+#ifndef _WIN32
+    // Windows has no signal mask, and a process started there gets the three
+    // streams and nothing else (tools/host_windows/posix_process.cpp).
     sigset_t none;
     sigemptyset(&none);
     posix_spawnattr_setsigmask(&attributes, &none);
@@ -278,6 +304,7 @@ inline pid_t Spawn(const char *command, const std::vector<std::string> &options 
     posix_spawn_file_actions_addinherit_np(&actions, 2);
 #endif
     posix_spawnattr_setflags(&attributes, flags);
+#endif
     pid_t child = 0;
     if (posix_spawn(&child, arguments[0], &actions, &attributes, arguments.data(), environ))
         child = 0;
@@ -300,11 +327,15 @@ inline int &InUse()
     static int descriptor = -1;
     return descriptor;
 }
-// A file every version of the package has, new with each of them.
+// A file every version of the package has, new with each of them. On
+// Windows the host holds it open so that the helper can still move it away
+// (tools/host_windows/posix_files.cpp), and its lock covers none of its text.
 inline std::string LockFile()
 {
 #ifdef __APPLE__
     return Package() + "/Contents/Info.plist";
+#elif defined(_WIN32)
+    return ReleaseFile();
 #else
     return HostSettings::IsDirectory(Package()) ? ReleaseFile() : Package();
 #endif
@@ -321,10 +352,40 @@ inline bool Alone(bool keep = false)
     return alone;
 }
 
+#ifdef _WIN32
+// A restart of the machine is a new process this one only waits for
+// (tools/neo98_windows.cpp, StartAgain). The lock is then the new one's: this
+// one would keep an update from ever being alone.
+inline void Leave()
+{
+    if (InUse() >= 0)
+        close(InUse());
+    InUse() = -1;
+}
+#endif
 // This process goes on as the package that is in place now.
 inline void Continue(int argc, char **argv)
 {
     std::string program;
+#ifdef _WIN32
+    // The new program under the name of this one. Nobody waits for it here:
+    // while this process lives, Windows keeps the files of the version
+    // before, which the helper wants to take away.
+    program = HostSettings::Executable();
+    std::vector<char *> line = {program.data()};
+    for (int i = 1; i < argc; ++i)
+        line.push_back(argv[i]);
+    line.push_back(nullptr);
+    fflush(stdout);
+    fflush(stderr);
+    pid_t next = 0;
+    if (const int error = posix_spawn(&next, program.c_str(), nullptr, nullptr, line.data(), environ))
+    {
+        fprintf(stderr, "cannot start the new version %s: %s\n", program.c_str(), strerror(error));
+        _exit(11);
+    }
+    _exit(0);
+#else
 #ifdef __APPLE__
     // Not resolved: a game machine is the program of its launcher bundle.
     char raw[PATH_MAX];
@@ -357,6 +418,7 @@ inline void Continue(int argc, char **argv)
     execv(program.c_str(), arguments.data());
     fprintf(stderr, "cannot start the new version %s: %s\n", program.c_str(), strerror(errno));
     _exit(11);
+#endif
 }
 // The first thing of a start of the app. `machine` is the folder of the normal
 // machine, whose game machines have the saved states. Does not return when

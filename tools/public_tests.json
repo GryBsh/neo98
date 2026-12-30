@@ -18,10 +18,7 @@
       "test_camera_host.py": "the host devices service has no Windows back end",
       "test_host_devices_claims.py": "the host devices service has no Windows back end",
       "test_media_center_host.py": "Media Center has no Windows host; the test drives the Linux host under X11 or the Mac host",
-      "test_multitouch_host.py": "ARM64 programs are a feature of the Mac host; tools/arm64_sdk.py is not ported",
-      "test_release_bundle.py": "packages and updates are missing on Windows",
-      "test_update_app.py": "packages and updates are missing on Windows",
-      "test_update_package.py": "packages and updates are missing on Windows"
+      "test_multitouch_host.py": "ARM64 programs are a feature of the Mac host; tools/arm64_sdk.py is not ported"
     }
   }
 }

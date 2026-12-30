@@ -32,6 +32,7 @@
 #include "host_states_linux.h"
 #include "host_windows/window_shell.h"
 #include "host_windows/seamless.h"
+#include "host_update.h"
 #include <algorithm>
 #include <map>
 #include <spawn.h>
@@ -293,6 +294,7 @@ int StartAgain(const std::vector<std::string> &arguments)
     for (auto &argument : copy) again.push_back(argument.data());
     again.push_back(nullptr);
     pid_t child = 0;
+    HostUpdate::Leave();
     if (const int error = posix_spawn(&child, again[0], nullptr, nullptr, again.data(), nullptr))
     {
         fprintf(stderr, "Restart failed: %s\n", strerror(error));
@@ -302,25 +304,54 @@ int StartAgain(const std::vector<std::string> &arguments)
     while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
     return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 }
+// The machine a start will run, as far as its command line tells: its game
+// machines have the saved states an update may take away
+// (tools/host_update.h). The start itself finds it later, step by step.
+std::string NormalMachine(int argc, char **argv)
+{
+    for (int i = 1; i + 1 < argc; ++i)
+        if (!strcmp(argv[i], "--system-tree") || !strcmp(argv[i], "--drive-c")) return argv[i + 1];
+    if (const char *root = getenv("NEO98_WIN98_ROOT"); root && *root) return root;
+    if (WindowsSetup::Packaged())
+        if (const std::string root = WindowsSetup::Remembered(); !root.empty()) return root;
+    return LinuxHost::MachineFolder();
+}
 }
 
 int main(int argc, char **argv)
 {
     WindowShell::Console();
     setvbuf(stdout, nullptr, _IONBF, 0);
+    if (const int code = HostUpdate::Command(argc, argv, HostMachineState::Engines()); code >= 0) return code;
     // The game machines and their states from the command line, as in the
     // other hosts; no machine runs for these.
     if (const int code = LinuxHost::GameMachineCommand(argc, argv); code >= 0) return code;
     if (const int code = LinuxHost::GameMachineStateCommand(argc, argv); code >= 0) return code;
+    // A prepared update goes in before anything of this version runs.
+    if (argc < 2 || (strcmp(argv[1], "--help") && strcmp(argv[1], "-h")))
+        HostUpdate::AtStart(argc, argv, HostMachineState::Engines(), NormalMachine(argc, argv));
+    // The package's machine, or the window that sets one up
+    // (tools/host_setup_windows.h).
+    // A host without Unicorn on a PC without the hypervisor runs no Windows
+    // 98 (tools/host_windows/engines.h): it says so before it installs one.
+    const std::string engines = WindowsEngines::Problem();
+    if (WindowsSetup::Needed(argc, argv))
+    {
+        if (!engines.empty()) { WindowShell::Failure(engines.c_str()); return 1; }
+        if (!WindowsSetup::Ask()) return 1;
+    }
     LinuxHost::Options options;
     // The command line as it was given: a restart starts from it again.
     const int given_argc = argc;
     char **const given_argv = argv;
     static GameMachine game;
     if (!game.Load(argc, argv, options)) return 2;
-    if (!game.folder.empty()) HostSettings::RedirectLog();
+    // Started from Explorer, a game machine and the package write their
+    // session into a log.
+    if (!game.folder.empty() || WindowsSetup::Packaged()) HostSettings::RedirectLog();
     if (!LinuxHost::Parse(argc, argv, options)) { LinuxHost::Help(true); return 2; }
     if (options.help) { LinuxHost::Help(true); return 0; }
+    if (!engines.empty()) { WindowShell::Failure(engines.c_str()); return 1; }
     HostState::save_path = options.state_save;
     HostState::load_path = options.state_load;
     // A file of the PC to open is named in full and with '/': a machine that
@@ -390,7 +421,7 @@ int main(int argc, char **argv)
         if (!named.drive_c && !named.ram && !tree && !IsDirectory(HostVolume::DefaultDriveC()))
         {
             WindowShell::Failure(("Neo98 found no Windows 98 folder. It looked for:\n\n" + HostVolume::DriveCPlaces() +
-                                  "\n\nInstall Windows 98 first (python neo98.py setup --iso ...), or name its folder with "
+                                  "\n\nStart the program with --setup to choose or install one, or name its folder with "
                                   "--drive-c or NEO98_WIN98_ROOT. docs/WINDOWS-HOST.md has the steps.").c_str());
             return 1;
         }
@@ -685,6 +716,12 @@ int main(int argc, char **argv)
     auto next_state_menu = start;
     WindowShell::State shell_state;
     shell_state.game = !game.folder.empty();
+    // The package looks for a new version of itself (tools/host_update.h).
+    HostUpdate::Watch updates;
+    updates.Begin(HostMachineState::Engines(),
+                  !game.folder.empty() ? game.saved.game_source : mounted.drive_c ? mounted.drive_c : HostVolume::DefaultDriveC(),
+                  !game.folder.empty());
+    HostMenu::State update_menu;
     // NEO98_HOST_INPUT="seconds:action=value;...": the input script of the
     // other hosts (tools/host_input_linux.h), by which the host tests press
     // keys, click and take pictures. The steps of a host that this one has
@@ -1162,6 +1199,8 @@ int main(int argc, char **argv)
         {
             using Action = WindowShell::Action;
             if (request.action == Action::Quit) running = false;
+            else if (request.action == Action::Update) updates.Chosen();
+            else if (request.action == Action::UpdateAutomatic) updates.SetAutomatic(request.value);
             else if (request.action == Action::Reboot) { reboot = true; running = false; }
             else if (request.action == Action::Open)
             {
@@ -1377,6 +1416,14 @@ int main(int argc, char **argv)
             shell_state.states_last = !states.NeedsRun() && !states.Last().empty();
             next_state_menu = now + std::chrono::milliseconds(250);
         }
+        updates.Turn();
+        updates.Fill(update_menu);
+        shell_state.update = update_menu.update;
+        shell_state.update_automatic = update_menu.update_automatic;
+        shell_state.update_busy = update_menu.update_busy;
+        // An update the person wants now: the machine ends, and the start
+        // after it puts the new version in place.
+        if (updates.Restart()) { reboot = true; running = false; }
         WindowShell::Update(shell_state);
 
         // A state that waits for the current call lets a paused machine run
@@ -1618,7 +1665,8 @@ int main(int argc, char **argv)
         arguments.emplace_back(std::to_string(scale));
         if (!state_restart.empty()) { arguments.emplace_back("--load-state"); arguments.push_back(state_restart); }
         printf("NEO98 HOST restart reason=%s\n", !state_restart.empty() ? "load state" : getenv("NEO98_LINUX_STATE_ERROR") ? "state not loaded"
-                                                 : exitwindows_reboot ? "exitwindows" : X86::Application::DosModeBoot() ? "ms-dos mode" : "menu");
+                                                 : exitwindows_reboot ? "exitwindows" : X86::Application::DosModeBoot() ? "ms-dos mode"
+                                                 : updates.Restart() ? "update" : "menu");
         fflush(stdout);
         // The new image starts from the drive and the registry's journal:
         // what Windows wrote goes there first.

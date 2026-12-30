@@ -38,7 +38,9 @@
 // such as build/win98-c of a checkout) is taken as drive C: directly, with
 // its journal beside it.
 // NEO98_SETTINGS_DIR and NEO98_LOG_DIR name other places than
-// ~/Library/Application Support/Neo98 and ~/Library/Logs/Neo98 (tests).
+// ~/Library/Application Support/Neo98 and ~/Library/Logs/Neo98 (tests). On
+// Windows the two are %APPDATA%\Neo98 and %LOCALAPPDATA%\Neo98\Logs, and
+// NEO98_DATA_DIR names another place than %LOCALAPPDATA%\Neo98.
 #pragma once
 #include "legacy_data.h"
 #include <cerrno>
@@ -107,6 +109,27 @@ inline std::string Home()
     const char *home = getenv("HOME");
     return home && *home ? home : "/";
 }
+#ifdef _WIN32
+// A folder of the person's profile that Windows names in its environment,
+// with '/' as everywhere in the host: %APPDATA% for what follows them to
+// another PC (the settings), %LOCALAPPDATA% for what belongs to this one.
+inline std::string WindowsFolder(const char *variable, const char *below_home)
+{
+    const char *named = getenv(variable);
+    std::string folder = named && *named ? named : Home() + below_home;
+    for (auto &c : folder) if (c == '\\') c = '/';
+    while (folder.size() > 3 && folder.back() == '/') folder.pop_back();
+    return folder;
+}
+// The machine setup installs, its work folder, the logs and the downloads of
+// an update: %LOCALAPPDATA%\Neo98 (docs/WINDOWS-HOST.md).
+inline std::string DataDirectory()
+{
+    const char *other = getenv("NEO98_DATA_DIR");
+    if (other && *other) return other;
+    return WindowsFolder("LOCALAPPDATA", "/AppData/Local") + "/Neo98";
+}
+#endif
 inline std::string DefaultMachine();
 inline std::string Directory()
 {
@@ -116,6 +139,8 @@ inline std::string Directory()
 #ifdef __APPLE__
     return LegacyData::MigrateDirectory(Home() + "/Library/Application Support/" + LegacyData::Brand(),
                                         Home() + "/Library/Application Support/Neo98");
+#elif defined(_WIN32)
+    return WindowsFolder("APPDATA", "/AppData/Roaming") + "/Neo98";
 #else
     const char *xdg = getenv("XDG_CONFIG_HOME");
     const std::string base = xdg && *xdg ? std::string(xdg) : Home() + "/.config";
@@ -129,6 +154,8 @@ inline std::string LogDirectory()
 #ifdef __APPLE__
     return LegacyData::MigrateDirectory(Home() + "/Library/Logs/" + LegacyData::Brand(),
                                         Home() + "/Library/Logs/Neo98");
+#elif defined(_WIN32)
+    return DataDirectory() + "/Logs";
 #else
     const char *xdg = getenv("XDG_STATE_HOME");
     const std::string base = xdg && *xdg ? std::string(xdg) : Home() + "/.local/state";

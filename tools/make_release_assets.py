@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Build local release assets (macOS: Neo98.dmg, Linux: Neo98-linux-x64.tar.gz and
-Neo98-x86_64.AppImage)
+Neo98-x86_64.AppImage, Windows: Neo98-windows-x64.zip)
 and complete pinned source archives of the GPL components they contain.
 
 The component sources go into the folder third-party-sources beside the
@@ -188,8 +188,18 @@ def main():
         shutil.copy2(ROOT / 'build/Neo98-linux-x64.tar.gz', args.output / 'Neo98-linux-x64.tar.gz')
         shutil.copy2(ROOT / 'build/Neo98-x86_64.AppImage', args.output / 'Neo98-x86_64.AppImage')
         update_part(args.output, 'linux-x64', appdir / 'AppRun')
+    elif not args.sources_only and sys.platform == 'win32':
+        # windows_app.package checks the folder as the other two are checked
+        # here, and refuses a host without its table of saved states.
+        from windows_app import NAME, PACKAGES_LIST, SOURCES_ASSET, package
+        folder = package(release=True)
+        shutil.copy2(ROOT / 'build' / (NAME + '.zip'), args.output / (NAME + '.zip'))
+        # The programs MSYS2 built, each with the address of its source
+        # package: the release links to this list.
+        shutil.copy2(folder / PACKAGES_LIST, args.output / SOURCES_ASSET)
+        update_part(args.output, 'windows-x64', folder / 'Neo98.exe')
     elif not args.sources_only:
-        if sys.platform != 'darwin': parser.error('Binary packaging requires macOS arm64 or Linux x64')
+        if sys.platform != 'darwin': parser.error('Binary packaging requires macOS arm64, Linux x64 or Windows x64')
         from mac_app import build_app, build_dmg, signing_identity
         if args.notarize and signing_identity() == '-':
             parser.error('--notarize needs NEO98_SIGN_IDENTITY set to a Developer ID Application certificate')

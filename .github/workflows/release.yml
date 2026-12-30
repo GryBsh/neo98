@@ -163,8 +163,75 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      NEO98_NATIVE_JOBS: '4'
+      NEO98_WITH_HOST_MEDIA: '0'
+      SDL_AUDIODRIVER: dummy
+      PYTHONUTF8: '1'
+    steps:
+      - name: Keep the line ends of the repository
+        # Git for Windows would turn them into CR LF, also in the patches and
+        # in what the checks of the tree compare.
+        shell: bash
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        # The build tools, what the hosts link (docs/WINDOWS-HOST.md), and the
+        # programs of the setup toolkit, which the package carries as MSYS2
+        # built them (tools/setup_toolkit.py).
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git make patch
+            mingw-w64-ucrt-x86_64-clang mingw-w64-ucrt-x86_64-lld
+            mingw-w64-ucrt-x86_64-llvm mingw-w64-ucrt-x86_64-llvm-tools
+            mingw-w64-ucrt-x86_64-compiler-rt mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-nasm mingw-w64-ucrt-x86_64-sdl2-compat
+            mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-python-pefile
+            mingw-w64-ucrt-x86_64-python-pillow mingw-w64-ucrt-x86_64-python-capstone
+            mingw-w64-ucrt-x86_64-unicorn mingw-w64-ucrt-x86_64-python-unicorn
+            mingw-w64-ucrt-x86_64-vulkan-headers mingw-w64-ucrt-x86_64-vulkan-loader
+            mingw-w64-ucrt-x86_64-shaderc mingw-w64-ucrt-x86_64-glslang
+            mingw-w64-ucrt-x86_64-qemu mingw-w64-ucrt-x86_64-mtools
+            mingw-w64-ucrt-x86_64-cabextract mingw-w64-ucrt-x86_64-tesseract-ocr
+            mingw-w64-ucrt-x86_64-tesseract-data-eng
+      - uses: actions/cache@v4
+        with:
+          path: |
+            third_party
+            build/dosbox-pure-host
+            build/release-downloads
+          key: windows-x64-release-deps-${{ hashFiles('unicorn/dependencies.json', 'sdk/dependencies.json', 'tools/build_dosbox_pure.py', 'tools/dosbox_pure_*.h') }}
+      - name: Build the Windows package
+        # Its two programs are built without Unicorn (tools/windows_app.py).
+        # The sources of the components Neo98 builds itself are those the Mac
+        # job publishes. Neo98-windows-x64-sources.txt names every program
+        # and DLL that is MSYS2's build with the address of its source
+        # package on MSYS2's server; the release notes link to that list.
+        run: python tools/make_release_assets.py --no-sources
+      - name: Update the package from one version to the next
+        if: env.NEO98_RELEASE_VERSION != ''
+        run: python tools/test_update_package.py build/release-assets/Neo98-windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: neo98-release-windows
+          path: |
+            build/release-assets/Neo98-windows-x64.zip
+            build/release-assets/Neo98-windows-x64-sources.txt
+            build/release-assets/update-*.json
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
-    needs: [macos, linux]
+    needs: [macos, linux, windows]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -223,7 +290,14 @@ jobs:
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --draft
           gh release upload "$GITHUB_REF_NAME" assets/* --clobber
           gh release view "$GITHUB_REF_NAME" --json body -q .body > notes.md
+          cp notes.md notes-before.md
           if ! grep -qF "$link" notes.md; then
             printf '\nSource code of the GPL components in these packages: %s\n' "$link" >> notes.md
-            gh release edit "$GITHUB_REF_NAME" --notes-file notes.md
           fi
+          # The Windows package also carries programs as MSYS2 built them;
+          # their source packages are on MSYS2's server.
+          list="https://github.com/$GH_REPO/releases/download/$GITHUB_REF_NAME/Neo98-windows-x64-sources.txt"
+          if [ -f assets/Neo98-windows-x64-sources.txt ] && ! grep -qF "$list" notes.md; then
+            printf '\nThe Windows package also contains programs built by MSYS2. %s lists each of them with the address of its source code at https://repo.msys2.org/mingw/sources/\n' "$list" >> notes.md
+          fi
+          cmp -s notes.md notes-before.md || gh release edit "$GITHUB_REF_NAME" --notes-file notes.md

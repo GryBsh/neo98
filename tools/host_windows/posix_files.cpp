@@ -756,6 +756,9 @@ int neo98_posix_flock(int fd, int operation)
     if (operation & 8) // LOCK_UN
         return UnlockFileEx(file, 0, 1, 0, &at) || GetLastError() == ERROR_NOT_LOCKED ? 0 : Fail();
     const DWORD flags = (operation & 2 ? LOCKFILE_EXCLUSIVE_LOCK : 0) | (operation & 4 ? LOCKFILE_FAIL_IMMEDIATELY : 0);
+    // flock converts the lock a descriptor holds; Windows would add a second
+    // one to it, and refuse an exclusive one over the holder's own shared one.
+    while (UnlockFileEx(file, 0, 1, 0, &at)) {}
     if (LockFileEx(file, flags, 0, 1, 0, &at)) return 0;
     const DWORD error = GetLastError();
     if (error == ERROR_LOCK_VIOLATION || error == ERROR_IO_PENDING) { errno = EWOULDBLOCK; return -1; }

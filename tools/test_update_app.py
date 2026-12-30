@@ -6,9 +6,10 @@ without GitHub and without a real package.
     python3 tools/test_update_app.py [-v] [Helper.test_newer ...]
 
 A server on this machine stands in for GitHub. The packages are small: on the
-Mac an app in a disk image, on Linux a file that starts like an AppImage. The
-program in them is tools/test_update_host.cpp, which does with
-tools/host_update.h what the hosts do.
+Mac an app in a disk image, on Linux a file that starts like an AppImage, on
+Windows a zip of the folder Neo98. The program in them is
+tools/test_update_host.cpp, which does with tools/host_update.h what the
+hosts do.
 
 Helper  tools/update_app.py by itself: what it finds, checks, prepares,
         refuses and installs.
@@ -23,7 +24,10 @@ tools/test_update_package.py does the same with real packages.
 from __future__ import annotations
 
 import contextlib
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    import msvcrt
 import functools
 import hashlib
 import http.server
@@ -39,6 +43,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -48,7 +53,8 @@ import update_app  # noqa: E402
 from native_app import FLAGS, ROOT  # noqa: E402
 
 MACOS = sys.platform == 'darwin'
-PLATFORM = 'macos-arm64' if MACOS else 'linux-x64'
+WINDOWS = sys.platform == 'win32'
+PLATFORM = 'macos-arm64' if MACOS else 'windows-x64' if WINDOWS else 'linux-x64'
 PACKAGE = update_app.PACKAGES[PLATFORM]
 ENGINES = {'dos': 'dos-3-core', 'windows': 'windows-1', 'dos-ui': 'dos-ui-1'}
 # The start of an AppImage: it goes on in the program of its mounted folder.
@@ -69,8 +75,48 @@ int main(int argc, char **argv) {
 '''
 
 
+# The Python of a Windows package is a program: this one goes on in the
+# Python the test runs with, with the words it was given.
+LAUNCHER = r'''
+#include <windows.h>
+#include <wchar.h>
+int wmain(void) {
+    static wchar_t command[32768];
+    const wchar_t *line = GetCommandLineW();
+    STARTUPINFOW startup = {sizeof startup};
+    PROCESS_INFORMATION made;
+    DWORD code = 127;
+    int quoted = 0;
+    for (; *line && (quoted || (*line != L' ' && *line != L'\t')); ++line) if (*line == L'"') quoted = !quoted;
+    swprintf(command, 32768, L"\"%ls\"%ls", PYTHON, line);
+    if (!CreateProcessW(PYTHON, command, NULL, NULL, TRUE, 0, NULL, NULL, &startup, &made)) return 127;
+    WaitForSingleObject(made.hProcess, INFINITE);
+    GetExitCodeProcess(made.hProcess, &code);
+    return (int)code;
+}
+'''
+
+
 def compile_c(*arguments):
     subprocess.run([str(word) for word in arguments], cwd=ROOT, env=neo98.tool_environment(), check=True)
+
+
+def hold(lock):
+    """The lock of the helper's work folder, taken as the helper takes it."""
+    if WINDOWS:
+        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+
+
+def program_of(package):
+    """The program of a package as it is installed."""
+    return package / 'Contents/MacOS/Neo98' if MACOS else package / update_app.PROGRAM if WINDOWS else package
+
+
+def release_of(package):
+    """A file of a prepared package whose change spoils it."""
+    return package / 'Contents/Resources/release.json' if MACOS else package / 'release.json' if WINDOWS else package
 
 
 class Packages:
@@ -78,12 +124,24 @@ class Packages:
 
     def __init__(self, work):
         self.work, self.made = work, {}
-        self.host = work / 'test-update-host'
+        self.host = work / ('test-update-host.exe' if WINDOWS else 'test-update-host')
         # Of the runtime only the volumes, which need nothing of Windows.
         compile_c('clang++', *FLAGS, 'tools/test_update_host.cpp', '-Isrc', 'src/volume.cpp', '-lz', '-o', self.host)
+        if WINDOWS:
+            # Two programs of Windows itself, without the layer of the hosts.
+            (work / 'programs').mkdir()
+            (work / 'programs/launcher.c').write_text(LAUNCHER)
+            (work / 'programs/broken.c').write_text('int main(void) { return 1; }\n')
+            self.launcher, self.broken = work / 'programs/python.exe', work / 'programs/broken.exe'
+            compile_c('clang', '--no-default-config', '-O1', '-municode', f'-DPYTHON=L"{Path(sys.executable).as_posix()}"',
+                      work / 'programs/launcher.c', '-o', self.launcher)
+            compile_c('clang', '--no-default-config', '-O1', work / 'programs/broken.c', '-o', self.broken)
 
     def python(self, path):
         path.parent.mkdir(parents=True)
+        if WINDOWS:
+            shutil.copy2(self.launcher, path)
+            return
         path.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
         path.chmod(0o755)
 
@@ -124,6 +182,22 @@ class Packages:
             subprocess.run(['codesign', '--force', '--sign', '-', str(app)], check=True, capture_output=True)
             package = folder / PACKAGE
             self.image(app, package)
+            self.made[version, runs] = package, app
+            return package, app
+        if WINDOWS:
+            app = folder / update_app.FOLDER
+            app.mkdir(parents=True)
+            shutil.copy2(self.host if runs else self.broken, app / update_app.PROGRAM)
+            self.python(app / 'toolkit/python/bin/python.exe')
+            self.helper(app / 'setup/tools')
+            (app / 'release.json').write_text(release)
+            names = sorted(path.relative_to(app).as_posix() for path in app.rglob('*') if path.is_file())
+            (app / update_app.MANIFEST).write_text('\n'.join([*names, update_app.MANIFEST]) + '\n')
+            package = folder / PACKAGE
+            with zipfile.ZipFile(package, 'w', zipfile.ZIP_DEFLATED) as out:
+                for path in sorted(app.rglob('*')):
+                    if path.is_file():
+                        out.write(path, (Path(app.name) / path.relative_to(app)).as_posix())
             self.made[version, runs] = package, app
             return package, app
         mount = folder / 'mount'
@@ -224,18 +298,22 @@ class Case(unittest.TestCase):
         app = self.place / installed.name
         if MACOS:
             subprocess.run(['ditto', str(installed), str(app)], check=True)
+        elif WINDOWS:
+            shutil.copytree(installed, app)
         else:
             shutil.copy2(installed, app)
         return app
 
     def version(self):
         """The version of the package that is in place now, from itself."""
-        program = self.app / 'Contents/MacOS/Neo98' if MACOS else self.app
-        return subprocess.run([str(program), '--version'], capture_output=True, text=True, check=True).stdout.strip()
+        return subprocess.run([str(program_of(self.app)), '--version'], capture_output=True, text=True, check=True).stdout.strip()
 
     def left(self):
-        """What lies beside the package and in the work folder."""
-        beside = sorted(path.name for path in self.place.iterdir() if path != self.app)
+        """What lies beside the package and in the work folder; on Windows
+        also what an update keeps in the folder of the package itself."""
+        beside = sorted(path.name for path in self.place.iterdir() if path.name != self.app.name)
+        if WINDOWS:
+            beside += sorted(path.name for path in self.app.iterdir() if path.name.startswith('.'))
         inside = sorted(path.name for path in self.work.iterdir()) if self.work.exists() else []
         return beside + inside
 
@@ -299,8 +377,8 @@ class Helper(Case):
         self.assertEqual(self.app.stat().st_mode, mode)
         previous = Path(status['previous'])
         self.assertTrue(previous.exists())
-        program = previous / 'Contents/MacOS/Neo98' if MACOS else previous
-        self.assertEqual(subprocess.run([str(program), '--version'], capture_output=True, text=True).stdout, 'Neo98 0.2.9\n')
+        self.assertEqual(subprocess.run([str(program_of(previous)), '--version'], capture_output=True, text=True).stdout,
+                         'Neo98 0.2.9\n')
         # The new version removes the old one, and keeps nothing else.
         self.assertNotIn('previous', self.run_helper('clean', running='0.2.10'))
         self.assertFalse(previous.exists())
@@ -437,7 +515,7 @@ class Helper(Case):
     def test_prepared_package_changed(self):
         self.server.publish(PACKAGES.make('0.2.10')[0], '0.2.10')
         new = Path(self.run_helper()['file'])
-        with (new / 'Contents/Resources/release.json' if MACOS else new).open('ab') as stream:
+        with release_of(new).open('ab') as stream:
             stream.write(b' ')
         status = self.run_helper('install', code=1)
         self.assertEqual((status['state'], status['failed']), ('available', '0.2.10'))
@@ -456,7 +534,7 @@ class Helper(Case):
     def test_one_at_a_time(self):
         self.work.mkdir(parents=True)
         with (self.work / 'lock').open('w') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            hold(lock)
             self.run_helper(code=3)
         self.assertEqual(self.server.asked, [])
 
@@ -464,7 +542,7 @@ class Helper(Case):
         self.server.publish(PACKAGES.make('0.2.10')[0], '0.2.10')
         self.run_helper()
         lock = (self.work / 'lock').open('w')
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        hold(lock)
         self.addCleanup(setattr, update_app, 'PATIENCE', update_app.PATIENCE)
         update_app.PATIENCE = 0.2
         self.run_helper('install', code=3)
@@ -473,12 +551,68 @@ class Helper(Case):
         self.run_helper('install')
         self.assertEqual(self.version(), 'Neo98 0.2.10')
 
-    @unittest.skipIf(MACOS, 'the unpacked folder of the Linux archive')
+    @unittest.skipIf(MACOS or WINDOWS, 'the unpacked folder of the Linux archive')
     def test_archive_folder(self):
         self.server.publish(PACKAGES.make('0.2.10')[0], '0.2.10')
         self.app = PACKAGES.make('0.2.9')[0].parent / 'mount'
         status = self.run_helper()
         self.assertEqual((status['state'], status['reason']), ('available', 'Only the AppImage of Neo98 can update itself.'))
+
+    def test_repository_of_the_package(self):
+        self.assertEqual(update_app.repository_of({'repository': 'someone/neo98.fork'}), 'https://github.com/someone/neo98.fork')
+        for other in (None, '', 'neo98', '../x/y', 'a/b/c', 'https://example.com/a/b', 'a b/c', 'a/b\n', 3):
+            self.assertEqual(update_app.repository_of({'repository': other}), update_app.REPOSITORY, other)
+        self.assertEqual(update_app.repository_of({}), update_app.REPOSITORY)
+        there = 'https://github.com/someone/neo98'
+        self.assertEqual(update_app.package_address(update_app.feed_of(there), '0.3', 'a', there), there + '/releases/download/v0.3/a')
+        self.assertEqual(update_app.package_address('http://127.0.0.1:1', '0.3', 'a', there), 'http://127.0.0.1:1/a')
+
+    @unittest.skipUnless(WINDOWS, 'the folder of the Windows package')
+    def test_folder_keeps_what_is_not_of_the_package(self):
+        own = self.app / 'My machine/C/WINDOWS/WIN.INI'
+        own.parent.mkdir(parents=True)
+        own.write_text('mine')
+        self.server.publish(PACKAGES.make('0.2.10')[0], '0.2.10')
+        self.run_helper()
+        previous = Path(self.run_helper('install')['previous'])
+        self.assertEqual((self.version(), own.read_text()), ('Neo98 0.2.10', 'mine'))
+        self.assertFalse((previous / 'My machine').exists())
+        self.run_helper('clean', running='0.2.10')
+        self.assertEqual((own.read_text(), self.left()), ('mine', ['lock', 'status']))
+
+    @unittest.skipUnless(WINDOWS, 'the folder of the Windows package')
+    def test_folder_without_its_list(self):
+        (self.app / update_app.MANIFEST).unlink()
+        self.server.publish(PACKAGES.make('0.2.10')[0], '0.2.10')
+        status = self.run_helper()
+        self.assertEqual((status['state'], status['reason']),
+                         ('available', 'Only the unpacked Windows package of Neo98 can update itself.'))
+        self.assertNotIn('/' + PACKAGE, self.server.asked)
+
+    @unittest.skipUnless(WINDOWS, 'the folder of the Windows package')
+    def test_exchange_that_fails_is_undone(self):
+        """A folder of the person's stands where a file of the new version belongs."""
+        self.server.publish(PACKAGES.make('0.2.10')[0], '0.2.10')
+        self.run_helper()
+        helper = self.app / 'setup/tools/update_app.py'
+        helper.unlink()
+        (helper / 'kept').mkdir(parents=True)
+        status = self.run_helper('install', code=1)
+        self.assertEqual((status['state'], status['failed']), ('available', '0.2.10'))
+        self.assertEqual((self.version(), self.left(), (helper / 'kept').is_dir()), ('Neo98 0.2.9', ['lock', 'status'], True))
+        self.assertTrue((self.app / 'toolkit/python/bin/python.exe').is_file())
+
+    @unittest.skipUnless(WINDOWS, 'the zip of the Windows package')
+    def test_zip_that_reaches_outside(self):
+        package = self.folder / PACKAGE
+        with zipfile.ZipFile(PACKAGES.make('0.2.10')[0]) as good, zipfile.ZipFile(package, 'w') as bad:
+            for item in good.infolist():
+                bad.writestr(item, good.read(item))
+            bad.writestr('Neo98/../../outside.txt', 'x')
+        self.server.publish(package, '0.2.10')
+        status = self.run_helper()
+        self.assertEqual((status['state'], status['reason']), ('available', 'The download is damaged: it holds an unsafe path.'))
+        self.assertFalse((self.work / 'outside.txt').exists() or (self.work.parent / 'outside.txt').exists())
 
     @unittest.skipUnless(MACOS, 'signatures are of the Mac')
     def test_app_without_signer(self):
@@ -554,23 +688,27 @@ class Feed(unittest.TestCase):
 
 class Host(Case):
     def environment(self, **more):
-        env = {name: value for name, value in os.environ.items() if not name.startswith(('NEO98_', 'TEST_', 'APP'))}
+        # APPIMAGE and APPDIR; on Windows APPDATA is the person's own folder.
+        own = ('NEO98_', 'TEST_') if WINDOWS else ('NEO98_', 'TEST_', 'APP')
+        env = {name: value for name, value in os.environ.items() if not name.startswith(own)}
         return env | {'NEO98_SETTINGS_DIR': str(self.settings), 'NEO98_UPDATE_FEED': self.server.address, 'NEO98_UPDATE_DELAY': '0',
                       'TEST_ENGINES': ','.join(f'{kind}={engine}' for kind, engine in ENGINES.items()),
                       'TEST_MACHINE': str(self.folder / 'machine')} | more
 
     def command(self, *arguments):
-        return [str(self.app / 'Contents/MacOS/Neo98' if MACOS else self.app), *arguments]
+        return [str(program_of(self.app)), *arguments]
 
     def start(self, *arguments, **more):
-        result = subprocess.run(self.command(*arguments), env=self.environment(**more), capture_output=True, text=True, timeout=120)
+        result = subprocess.run(self.command(*arguments), env=self.environment(**more), capture_output=True, text=True,
+                                encoding='utf-8', timeout=120)
         self.assertEqual((result.returncode, result.stderr), (0, ''), result.stdout)
         return result.stdout
 
     def look(self, until='state=', **more):
         """A session in which the helper looks for an update, up to a line of
         its output: the one of the helper, which has written the status then."""
-        process = subprocess.Popen(self.command(), env=self.environment(TEST_LOOP='60', **more), stdout=subprocess.PIPE, text=True)
+        process = subprocess.Popen(self.command(), env=self.environment(TEST_LOOP='60', **more), stdout=subprocess.PIPE, text=True,
+                                   encoding='utf-8')
         lines = []
         for line in process.stdout:
             lines.append(line)
@@ -737,7 +875,7 @@ class Host(Case):
         self.publish()
         self.look()
         new = Path(update_app.read_status(self.work)['file'])
-        with (new / 'Contents/Resources/release.json' if MACOS else new).open('ab') as stream:
+        with release_of(new).open('ab') as stream:
             stream.write(b' ')
         said = self.start()
         self.assertIn('NEO98 HOST update 0.2.10 failed: The ', said)
@@ -753,6 +891,10 @@ class Host(Case):
 
 REAL = update_app.team, update_app.requirement
 if __name__ == '__main__':
+    if WINDOWS:
+        # The stand-in host is compiled with the layer of the Windows hosts.
+        import native_app
+        native_app.host_layer_config()
     WORK = neo98.output_directory('update-app')
     shutil.rmtree(WORK, ignore_errors=True)
     WORK.mkdir(parents=True)

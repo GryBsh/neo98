@@ -22,6 +22,10 @@
 #ifdef NEO98_WITH_DOSBOX
 #include "host_dos_vm.h"
 #endif
+#ifdef _WIN32
+#include "host_setup_windows.h"
+#include "host_windows/engines.h"
+#endif
 #include <chrono>
 #include <csignal>
 #include <memory>
@@ -36,8 +40,10 @@ struct Options
 {
     std::string exe = "C:\\WINDOWS\\EXPLORER.EXE", command, font, screenshot, game_machine, load_state;
 #ifdef _WIN32
-    // Beside the Win98 folder, wherever the host was started from.
-    std::string reports = HostVolume::BuildFolder() + "/crash-reports", printer = HostVolume::BuildFolder() + "/print-output";
+    // Beside the Win98 folder, wherever the host was started from; a package
+    // (tools/host_setup_windows.h) keeps them with the person's other data.
+    std::string reports = WindowsSetup::Packaged() ? WindowsSetup::ReportDirectory() : HostVolume::BuildFolder() + "/crash-reports";
+    std::string printer = WindowsSetup::Packaged() ? WindowsSetup::PrintDirectory() : HostVolume::BuildFolder() + "/print-output";
 #else
     std::string reports = "build/crash-reports", printer = "build/print-output";
 #endif
@@ -98,6 +104,10 @@ inline bool Parse(int argc, char **argv, Options &out)
         else if (option == "--wheel-focus") out.wheel_focus = true;
         else if (option == "--wheel-pointer") out.wheel_focus = false;
         else if (option == "--ram-drive" || option == "--no-registry-file" || option == "--setup-linux" || option == "--host-clock") {}
+#ifdef _WIN32
+        // tools/host_setup_windows.h
+        else if (option == "--setup") {}
+#endif
         else if (option == "--exe" || option == "--open-host" || option == "--activate-program" || option == "--quit-program" || option == "--command" || option == "--font" || option == "--time-limit" || option == "--game-machine" || option == "--load-state" ||
                  option == "--scale" || option == "--screenshot" || option == "--crash-report-dir" || option == "--printer-output" ||
                  option == "--state-save" || option == "--state-load" || option == "--native-module" || option == "--directory")
@@ -150,7 +160,12 @@ inline bool Parse(int argc, char **argv, Options &out)
 // The host system in what the hosts print: the Windows hosts are built from
 // this session too (tools/neo98_windows.cpp, docs/WINDOWS-HOST.md).
 #ifdef _WIN32
-constexpr const char *HostName = "Windows", *HostTitle = "Windows x64, x86 execution by Unicorn", *HostReport = "windows-x64-unicorn";
+#ifdef NEO98_NO_UNICORN
+// The programs of the package (tools/host_windows/engines.h).
+constexpr const char *HostName = "Windows", *HostTitle = "Windows x64, native x86 execution", *HostReport = "windows-x64-native";
+#else
+constexpr const char *HostName = "Windows", *HostTitle = "Windows x64, native x86 execution, or Unicorn where the PC does not allow it", *HostReport = "windows-x64-unicorn";
+#endif
 #else
 constexpr const char *HostName = "Linux", *HostTitle = "Linux x64, native x86 execution", *HostReport = "linux-x64-native";
 #endif
@@ -187,6 +202,7 @@ inline void Help(bool window)
                      "  --seamless-taskbar     Show the taskbar of Windows 98 in the seamless view\n"
                      "  --seamless-icons       Show the icons of its desktop there\n"
                      "  --game-machine FOLDER  Game machine with separate write layers\n"
+                     "  --setup                Choose or install the Windows 98 folder\n"
                      "  F11 toggles full screen, Ctrl+Shift+S the seamless view;\n"
                      "  Ctrl+Alt lets go of a mouse a game holds.");
 #else
