@@ -194,6 +194,47 @@ struct Sdl
     bool started = false;
     ~Sdl() { if (started) SDL_Quit(); }
 };
+// The machine folder that the game machines of a drive C: belong to: the
+// folder that is drive C:, or the one the settings name when drive C: is its
+// folder "C", as a machine of the Mac host lies (tools/host_settings.h).
+std::string MachineOf(const std::string &drive_c)
+{
+    const std::string machine = LinuxHost::MachineFolder();
+    return HostSettings::DriveC(machine) == LinuxHost::RealPath(drive_c) ? machine : drive_c;
+}
+// Whether a program opened from the PC is asked about, normally or as a game
+// machine, and the programs that were answered "normally". Both lie in the
+// settings of the normal machine under the names of the other hosts
+// (open.ask and open.normal, tools/host_settings.h); a game machine has
+// settings of its own and asks nothing.
+struct OpenQuestion
+{
+    bool ask = true;
+    std::vector<std::string> normal;
+    void Load()
+    {
+        HostSettings::Settings saved;
+        HostSettings::Load(saved);
+        ask = saved.open_ask;
+        normal = saved.open_normal;
+    }
+    bool Ask(const std::string &path) const
+    {
+        if (!ask) return false;
+        for (const auto &known : normal)
+            if (HostGameMachine::SameFile(known, path)) return false;
+        return true;
+    }
+    // The other lines of the file stay as they are at this moment.
+    void Save() const
+    {
+        HostSettings::Settings saved;
+        HostSettings::Load(saved);
+        saved.open_ask = ask;
+        saved.open_normal = normal;
+        if (!HostSettings::Save(saved)) fprintf(stderr, "Could not save settings: %s\n", HostSettings::File().c_str());
+    }
+};
 // A game machine as the start names it, --game-machine NAME or FOLDER
 // (tools/host_game_machine.h). Its settings.ini says which program it runs
 // and which machine it was made from; the command line that follows from
@@ -211,7 +252,7 @@ struct GameMachine
         for (int i = 1; i + 1 < argc; ++i)
             if (!strcmp(argv[i], "--game-machine"))
             {
-                folder = HostGameMachine::Resolve(argv[i + 1], drives.drive_c ? std::string(drives.drive_c) : LinuxHost::MachineFolder());
+                folder = HostGameMachine::Resolve(argv[i + 1], drives.drive_c ? MachineOf(drives.drive_c) : LinuxHost::MachineFolder());
                 if (folder.empty()) { fprintf(stderr, "Game machine not found: %s\n", argv[i + 1]); return false; }
             }
         if (folder.empty()) return true;
@@ -718,6 +759,7 @@ int main(int argc, char **argv)
     unsigned long long last_console_hash = 0, last_frame = User::FrameSerial();
     const unsigned char *last_console = nullptr;
     bool running = true, expired = false, reboot = false, exitwindows_reboot = false, dos_mode_next = false;
+    bool first_end_said = false;
     bool paused = false, online = !options.offline;
     // `paused`: the machine stands. `user_paused`: the person, a script or a
     // loaded state asked for that; while a state is saved or its list is open
@@ -730,6 +772,9 @@ int main(int argc, char **argv)
     bool wifi = options.wifi;
     hardware.SetWifi(wifi);
     shell_state.wifi = wifi;
+    OpenQuestion open_question;
+    if (game.folder.empty()) open_question.Load();
+    shell_state.open_ask = open_question.ask;
     for (unsigned port = 0; port < 4; ++port)
         if (const char *endpoint = getenv(("NEO98_COM" + std::to_string(port + 1)).c_str())) shell_state.com[port] = endpoint;
     // The package looks for a new version of itself (tools/host_update.h).
@@ -992,7 +1037,7 @@ int main(int argc, char **argv)
     // The game machines of this machine, for the menu File: read when the
     // person opens the menu bar.
     WindowShell::BeforeMenu([&] {
-        const std::string machine = game.folder.empty() ? roots['C'] : game.saved.game_source;
+        const std::string machine = game.folder.empty() ? MachineOf(roots['C']) : game.saved.game_source;
         shell_state.games.clear();
         for (const auto &entry : HostGameMachine::List(machine)) shell_state.games.push_back({entry.name, entry.folder, entry.running});
         WindowShell::Update(shell_state);
@@ -1013,8 +1058,16 @@ int main(int argc, char **argv)
         // Without a screen nobody can close the window: as in the other
         // hosts, this one ends when its first program has, whatever that
         // started (the dummy driver of the tests).
-        if (headless && (session.app->Status() == X86::Application::Exited || session.app->Status() == X86::Application::Failed))
-            break;
+        // A game machine runs on with what its first program started.
+        const bool first_ended = session.app->Status() == X86::Application::Exited || session.app->Status() == X86::Application::Failed;
+        if (headless && game.folder.empty() && first_ended) break;
+        if (first_ended && !game.folder.empty() && !first_end_said)
+        {
+            first_end_said = true;
+            printf("NEO98 HOST game machine: first process %s code=%u, %u more running\n",
+                   session.app->Status() == X86::Application::Exited ? "exited" : "failed", session.app->ExitCode(),
+                   X86::Application::LiveChildren());
+        }
         if (stats && *stats && std::chrono::steady_clock::now() >= next_stats)
         {
             // The pictures presented through DirectDraw and the frames the
@@ -1223,6 +1276,7 @@ int main(int argc, char **argv)
             HostSingle::Take(handed);
             for (const auto &line : handed)
             {
+                printf("NEO98 HOST second start: %s\n", line.c_str());
                 if (!seamless_enabled)
                 {
                     SDL_RestoreWindow(window.get());
@@ -1253,9 +1307,47 @@ int main(int argc, char **argv)
                 const std::string extension = dot == std::string::npos ? "" : request.path.substr(dot);
                 if (!strcasecmp(extension.c_str(), ".iso") || !strcasecmp(extension.c_str(), ".cue"))
                 { WindowShell::Post({Action::InsertCdrom, 0, request.path}); continue; }
+                // A program of the PC that has a game machine starts that
+                // one; a program without is asked about once, normally or as
+                // a game machine, as in the other hosts. Not one that
+                // installs something, and nothing where no window can ask.
+                if (!request.value && game.folder.empty() && HostGameMachine::ProgramName(request.path) &&
+                    !HostGameMachine::InstallerName(request.path))
+                {
+                    const auto games = HostGameMachine::FindFor(MachineOf(roots['C']), request.path, GuestPath(request.path, roots));
+                    if (games.size() == 1)
+                    {
+                        printf("NEO98 HOST open %s: its game machine %s\n", request.path.c_str(), games.front().name.c_str());
+                        WindowShell::Post({Action::GameLaunch, 0, games.front().folder});
+                        continue;
+                    }
+                    if (games.size() > 1 && WindowShell::Handle())
+                    {
+                        std::vector<std::string> names;
+                        for (const auto &entry : games) names.push_back(entry.name);
+                        const int chosen = WindowShell::ChooseGame(names);
+                        printf("NEO98 HOST open %s: %zu game machines, chosen %s\n", request.path.c_str(), games.size(),
+                               chosen < 0 ? "none" : names[size_t(chosen)].c_str());
+                        if (chosen >= 0) WindowShell::Post({Action::GameLaunch, 0, games[size_t(chosen)].folder});
+                        continue;
+                    }
+                    if (open_question.Ask(request.path) && WindowShell::Handle())
+                    {
+                        bool never = false;
+                        const int answer = WindowShell::AskOpen(request.path, never);
+                        printf("NEO98 HOST open %s: asked, answer=%s never=%d\n", request.path.c_str(),
+                               answer == 1 ? "normally" : answer == 2 ? "game machine" : "none", never ? 1 : 0);
+                        if (!answer) continue;
+                        if (answer == 1) open_question.normal.push_back(request.path);
+                        if (never) open_question.ask = false;
+                        if (answer == 1 || never) open_question.Save();
+                        shell_state.open_ask = open_question.ask;
+                        if (answer == 2) { WindowShell::Post({Action::GameCreate, 0, request.path}); continue; }
+                    }
+                }
                 // value 1: a path of the guest (a second start handed it
                 // over). Every other path is a file of the PC.
-                std::string guest = request.value ? request.path : std::string();
+                std::string guest = request.value == 1 ? request.path : std::string();
                 if (guest.empty()) map_host_file(request.path, guest);
                 if (!guest.empty())
                 {
@@ -1264,6 +1356,14 @@ int main(int argc, char **argv)
                     X86::Application::RequestOpen(guest.c_str());
                 }
                 else WindowShell::Notice("Open program", "Could not open the file.");
+            }
+            else if (request.action == Action::OpenAsk)
+            {
+                if (!game.folder.empty()) continue;
+                open_question.ask = !open_question.ask;
+                open_question.Save();
+                shell_state.open_ask = open_question.ask;
+                printf("NEO98 HOST open question %s\n", open_question.ask ? "on" : "off");
             }
             else if (request.action == Action::ChooseDriveD)
             {
@@ -1349,9 +1449,11 @@ int main(int argc, char **argv)
             else if (request.action == Action::StateList) states.Open();
             else if (request.action == Action::GameLaunch)
             {
-                const auto folder = HostGameMachine::Resolve(request.path, roots['C']);
-                if (folder.empty() || !HostGameMachine::Spawn({HostSettings::Executable(), "--game-machine", folder}, {}))
-                    WindowShell::Notice("Game machine", "Could not start the game machine.");
+                const auto folder = HostGameMachine::Resolve(request.path, game.folder.empty() ? MachineOf(roots['C']) : game.saved.game_source);
+                const bool started = !folder.empty() && HostGameMachine::Spawn({HostSettings::Executable(), "--game-machine", folder}, {});
+                printf("NEO98 HOST game machine start name=%s %s\n",
+                       folder.empty() ? request.path.c_str() : HostGameMachine::Leaf(folder).c_str(), started ? "ok" : "failed");
+                if (!started) WindowShell::Notice("Game machine", "Could not start the game machine.");
             }
             else if (request.action == Action::GameCreate)
             {
@@ -1363,8 +1465,7 @@ int main(int argc, char **argv)
                 const auto separator = path.find('|');
                 const bool scripted = separator != std::string::npos;
                 if (scripted) { make.name = path.substr(separator + 1); path.resize(separator); }
-                make.machine = HostSettings::DriveC(LinuxHost::MachineFolder()) == LinuxHost::RealPath(roots['C'])
-                                   ? LinuxHost::MachineFolder() : roots['C'];
+                make.machine = MachineOf(roots['C']);
                 const bool guest_path = SystemTreeHost::GuestPath(path.c_str());
                 make.program = guest_path ? path : GuestPath(path, roots);
                 if (make.program.empty()) map_host_file(path, make.program);
@@ -1521,7 +1622,11 @@ int main(int argc, char **argv)
         {
             if (session_end.requested) { end_flags = session_end.flags; end_code = session_end.code; }
             printf("NEO98 HOST exitwindows flags=%08x code=%u\n", end_flags, end_code);
-            reboot = !(end_flags & 9) || (end_flags & 2);
+            // Shut down and power off end the machine, restart brings it up
+            // again. A log off does that too in the normal machine, which
+            // has no login; in a game machine it would start the game the
+            // person has just left, so it ends there, as in the Mac host.
+            reboot = (end_flags & 2) || (!(end_flags & 9) && game.folder.empty());
             dos_mode_next = end_code == X86::Application::SessionExitToDos;
             exitwindows_reboot = reboot;
             running = false;

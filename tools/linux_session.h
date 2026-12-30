@@ -306,7 +306,9 @@ class Session
             const auto lock = HostSingle::Acquire(drive, owner);
             if (lock != HostSingle::Result::Owner)
             {
-                if (lock == HostSingle::Result::Running && allow_forward && options.command.empty())
+                // A game machine is handed over whatever its game is started with.
+                if (lock == HostSingle::Result::Running && allow_forward &&
+                    (options.command.empty() || !options.game_machine.empty()))
                 {
                     char process[64], executable[PATH_MAX] = {}, own[PATH_MAX] = {};
                     snprintf(process, sizeof process, "/proc/%ld/exe", owner);

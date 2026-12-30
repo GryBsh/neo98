@@ -218,7 +218,9 @@ from F: on. Windows 98 is not told that this drive arrived: Explorer
 answers a new drive with a folder window of it, which would lie over the
 opened program and take the screen from one in full screen. A drive of
 the **Drives** menu is announced. An `.iso` or `.cue` is put into the
-CD-ROM drive instead.
+CD-ROM drive instead. A program opened this way is asked about first,
+normally or as a game machine
+([Game machines](#game-machines-and-saved-states)).
 `C:\WINDOWS\NOTEPAD.EXE` exists on both sides, which is why the two
 options are separate.
 
@@ -230,13 +232,14 @@ shortcut or `build\native-app` itself. Without a Windows 98 folder the
 host says so, in a message box when it has no terminal. Without a program
 named, both start the Windows 98 desktop. A second start on the same drive C:
 does not open a second machine: it hands its program to the running one
-and exits.
+and exits. A start with a `--command` of its own cannot be handed over and
+names the process that holds the drive.
 
 ### The window
 
 | Menu | Items |
 | --- | --- |
-| File | Open program…, Open as game machine…, Game machines, Quit |
+| File | Open program…, Open as game machine…, Game machines, Ask about game machines when opening, Quit |
 | Edit | Cut, Copy, Paste (Ctrl+X, C, V for the program in front) |
 | Machine | Pause, Restart, Save state, Load latest state, States…, Send Ctrl+Alt+Delete, Start menu, Serial ports, Write crash report |
 | View | Scale 1x to 4x, Full screen (F11), Seamless view (Ctrl+Shift+S), Show Windows 98 taskbar in seamless view, Show Windows 98 desktop icons in seamless view |
@@ -355,6 +358,29 @@ The folder of a game machine lies in `Spielmaschinen` beside drive C:
 (`build\win98-c.Spielmaschinen\Game`). It holds the write layers, the
 settings, the states, a log and `Game.cmd`, which starts the game machine
 from Explorer or a shortcut (`tools/host_game_machine.h` names the files).
+
+A program of the PC (`.exe` or `.com`) that is opened in the normal
+machine, by **File → Open program…**, dropped on the window or handed over
+by a second start, is asked about first: **Open normally** or **Open as
+game machine**, which makes one and starts it. "Open normally" is kept for
+that program, and "Do not ask again" ends the question for all of them;
+**File → Ask about game machines when opening** turns it on again. Both
+are lines of `%APPDATA%\Neo98\settings.ini` with the names of the other
+hosts (`open.ask`, `open.normal`). A program that has a game machine starts
+that one without a question, and one that has several asks which. Nothing
+is asked about a setup program (by its name: SETUP, INSTALL, UNINSTALL,
+AUTORUN), a document, a program named as Windows 98 sees it (`--exe`), or
+where no window can ask.
+
+A game machine runs beside the normal machine and beside other game
+machines, each with the lock of its own drive C: (`C-Schicht.host-lock` in
+its folder). A second start of one that runs hands over to it and exits.
+One that runs is not deleted. While the normal machine runs, a game
+machine is made from its menu and not from the command line, which says
+so: the registry of a running machine is in its memory. A game machine
+ends with its game, also when the game logs Windows off (a 16-bit program
+that ends the session does); only a restart the game asks for starts it
+again.
 
 A saved state is the whole machine, memory and processors, with the files
 the game has written and a picture. In a game machine **Machine → Save
@@ -793,6 +819,24 @@ clicks with the mouse of the PC, the buttons of the taskbar and the menu
 of the notification icon are not part of the test. The host writes what
 its view holds to the file `NEO98_SEAMLESS_DUMP` names.
 
+### Game machines
+
+`tools/test_windows_game_machine.py` is to this host what
+`tools/test_game_machine_host.py` is to the Mac host, with the same guest
+(`tools/game_machine_fixture.c`) in a clone of the pristine drive C:. Its
+five parts (`--only PART` runs one after the first): the command line
+makes, lists and deletes game machines; the write layer over the file
+layer of the port, where the game reads, writes, deletes, renames, lists,
+maps, locks and watches files of the normal drive, two of them deleted
+there while it holds them open, and the normal drive is the same
+afterwards, file for file; games without a shell, one whose first process
+starts a second and leaves, one that faults, a DOS program and a 16-bit
+one; the normal machine with game machines beside it, with the locks, the
+second starts and what is refused while one runs; and, on a desktop nobody
+sees, the question when a program is opened, whose buttons, check box and
+menu item the test works as a person does.
+`tools/test_windows_savestates.py` has the saved states.
+
 ### The package
 
 `tools/test_windows_setup.py` starts the host as the package has it, on
@@ -874,6 +918,11 @@ of MSYS2 write a path, it is the file of the PC when there is one.
   and a state that is loaded there starts the game over with the files of
   the state; a DOS game is saved everywhere. The menu items have no keys
   yet.
+- **Of game machines:** the menu makes and starts them; deleting one is
+  for the command line (`--game-machine-delete`), as in the Linux host.
+  What the Mac host has beyond that is not here: an item that makes one
+  from the program in front, one that shows its folder, and the icon of
+  the game on its launcher (`Game.cmd` has none).
 - **Of the devices of the PC:** what the PC this port was written on does
   not have was built and not tried: a COM port (the tests reach the same
   code through a named pipe, and check how the line format is read), a
@@ -897,9 +946,11 @@ of MSYS2 write a path, it is the file of the PC when there is one.
   Hypervisor Platform" is off, everything runs in Unicorn in a build from
   source, and the first start of the desktop takes about half a minute on
   a current PC instead of ten seconds.
-- **Some of the tests.** Of the 463 tests that need Windows 98, 403 pass
+- **Some of the tests.** Of the 465 tests that need Windows 98, 407 pass
   on the engines the host chooses by itself (`native+hv`, two at a time)
-  and 39 need tools that are not in this tree: one pass over all of them
+  and 39 need tools that are not in this tree. The two that came to the
+  463 of before are the test of the camera and the one of game machines,
+  each run by itself. Of those 463, 403 passed in one pass over all of them
   with the package in the tree, whose test of the setup window is the one
   that came to the 462 of before. A second pass on a build without Unicorn
   (`NEO98_WITH_UNICORN=0`), as the package has it, gives the same;

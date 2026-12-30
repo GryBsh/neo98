@@ -22,9 +22,7 @@ inline bool Perform(const char *name, const char *path)
         {"scale-1", "scale1"}, {"scale-2", "scale2"}, {"cdrom-insert", "cdrom"}, {"cdrom-eject", "eject"},
         {"edit-cut", "cut"}, {"edit-copy", "copy"}, {"edit-paste", "paste"}, {"network-online", "network"},
         {"open-program", "open"}, {"state-list", "states"}, {"game-machine-create", "game-create"},
-        // Open without the question about a game machine, which this host
-        // never asks.
-        {"open-normal", "open"}};
+        {"game-machine-start", "game-launch"}};
     for (const auto &[from, to] : other)
         if (!strcmp(name, from)) { name = to; break; }
     return WindowShell::Perform(name, path);

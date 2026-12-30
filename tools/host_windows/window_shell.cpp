@@ -31,12 +31,16 @@ enum : unsigned
     IdGameCreate, IdGameNone, IdStateSave, IdStateLoad, IdStates,
     IdUpdate, IdUpdateAutomatic,
     IdWifi,
+    IdOpenAsk,
     IdGameFirst = 400, IdGameLast = 499,
     // Machine > Serial ports: SerialStep ids for each of COM1 to COM4, the
     // first for no endpoint, the second for one the person types, then the
     // endpoints the menu lists.
     IdSerialFirst = 500, SerialStep = 40, IdSerialLast = IdSerialFirst + 4 * SerialStep - 1,
 };
+// The buttons of the two questions about game machines: a test presses them
+// by these numbers (tools/test_windows_game_machine.py).
+enum : int { AskOpenNormal = 101, AskOpenGame = 102, ChooseGameFirst = 200 };
 HWND window = nullptr;
 HMENU bar = nullptr, games_menu = nullptr, help_menu = nullptr, serial_menus[4] = {};
 // What the menu of each COM port lists after its first two items.
@@ -250,6 +254,7 @@ bool Command(unsigned id, const char *path = nullptr)
     case IdStateLoad: Queue(Action::StateLoad, 0, path ? path : ""); return true;
     case IdStates: Queue(Action::StateList); return true;
     case IdOpen: QueuePath(Action::Open, path, L"Open program", false, programs, 2); return true;
+    case IdOpenAsk: Queue(Action::OpenAsk); return true;
     case IdQuit: Queue(Action::Quit); return true;
     case IdCut: Queue(Action::Edit, 'X'); return true;
     case IdCopy: Queue(Action::Edit, 'C'); return true;
@@ -412,6 +417,7 @@ bool Attach(SDL_Window *sdl_window)
     AppendMenuW(file, MF_STRING, IdGameCreate, L"Open as &game machine...");
     games_menu = Popup(file, L"Game &machines");
     AppendMenuW(games_menu, MF_STRING | MF_GRAYED, IdGameNone, L"(none yet)");
+    AppendMenuW(file, MF_STRING, IdOpenAsk, L"&Ask about game machines when opening");
     AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(file, MF_STRING, IdQuit, L"&Quit");
     HMENU edit = Popup(bar, L"&Edit");
@@ -546,6 +552,8 @@ void Update(const State &state)
     shown = state; shown_once = true;
     // Game machines are made from the normal machine, and only they have states.
     EnableMenuItem(bar, IdGameCreate, state.game ? MF_GRAYED : MF_ENABLED);
+    EnableMenuItem(bar, IdOpenAsk, state.game ? MF_GRAYED : MF_ENABLED);
+    CheckMenuItem(bar, IdOpenAsk, state.open_ask && !state.game ? MF_CHECKED : MF_UNCHECKED);
     EnableMenuItem(bar, IdStateSave, state.game && state.states_save ? MF_ENABLED : MF_GRAYED);
     EnableMenuItem(bar, IdStateLoad, state.game && state.states_last ? MF_ENABLED : MF_GRAYED);
     EnableMenuItem(bar, IdStates, state.game ? MF_ENABLED : MF_GRAYED);
@@ -580,7 +588,11 @@ bool Perform(const char *name, const char *path)
         {"fullscreen", IdFullscreen}, {"seamless", IdSeamless}, {"seamless-taskbar", IdSeamlessTaskbar},
         {"seamless-icons", IdSeamlessIcons}, {"drive-d", IdDriveD}, {"cdrom", IdCdromImage}, {"eject", IdEject},
         {"network", IdNetwork}, {"game-create", IdGameCreate}, {"state-save", IdStateSave}, {"state-load", IdStateLoad},
-        {"states", IdStates}, {"update", IdUpdate}, {"update-automatic", IdUpdateAutomatic}, {"wifi", IdWifi}};
+        {"states", IdStates}, {"update", IdUpdate}, {"update-automatic", IdUpdateAutomatic}, {"wifi", IdWifi},
+        {"open-ask", IdOpenAsk}};
+    // A file opened without the question about a game machine, as a script
+    // and a second start with a program of its own mean it.
+    if (name && !strcmp(name, "open-normal") && path && *path) { Queue(Action::Open, 2, path); return true; }
     // A COM port with its endpoint, as the menu of the other hosts names it: an empty one is none.
     if (name && !strncmp(name, "com", 3) && name[3] >= '1' && name[3] <= '4' && !name[4])
     { Queue(Action::ComPort, name[3] - '0', path ? path : ""); return true; }
@@ -629,6 +641,57 @@ void Ask(const char *title, const char *message, const std::vector<std::string> 
     int pressed = 0;
     if (SUCCEEDED(TaskDialogIndirect(&config, &pressed, nullptr, nullptr)) && pressed >= 100 && pressed < 100 + int(list.size()))
         answer(pressed - 100);
+}
+int AskOpen(const std::string &path, bool &never)
+{
+    never = false;
+    if (!window) return 0;
+    const std::wstring heading = L"How do you want to open " + Leaf(path) + L"?";
+    // The path as this PC writes it.
+    std::wstring shown = Wide(path);
+    for (auto &letter : shown)
+        if (letter == L'/') letter = L'\\';
+    const std::wstring text = L"A game machine keeps what the program writes (settings, saved games, patches) in a folder "
+                              L"of its own and leaves Windows 98 as it is.\n\n" + shown;
+    const TASKDIALOG_BUTTON buttons[] = {{AskOpenNormal, L"Open &normally"}, {AskOpenGame, L"Open as &game machine"}};
+    TASKDIALOGCONFIG config{};
+    config.cbSize = sizeof config;
+    config.hwndParent = window;
+    config.dwFlags = TDF_POSITION_RELATIVE_TO_WINDOW | TDF_ALLOW_DIALOG_CANCELLATION;
+    config.dwCommonButtons = TDCBF_CANCEL_BUTTON;
+    config.pszWindowTitle = L"Open program";
+    config.pszMainInstruction = heading.c_str();
+    config.pszContent = text.c_str();
+    config.cButtons = 2;
+    config.pButtons = buttons;
+    config.nDefaultButton = AskOpenNormal;
+    config.pszVerificationText = L"Do not ask again";
+    int pressed = 0;
+    BOOL checked = FALSE;
+    if (FAILED(TaskDialogIndirect(&config, &pressed, nullptr, &checked))) return 0;
+    never = checked != FALSE;
+    return pressed == AskOpenNormal ? 1 : pressed == AskOpenGame ? 2 : 0;
+}
+int ChooseGame(const std::vector<std::string> &names)
+{
+    if (!window || names.empty()) return -1;
+    std::vector<std::wstring> labels;
+    for (const auto &name : names) labels.push_back(Wide(name));
+    std::vector<TASKDIALOG_BUTTON> list;
+    for (size_t i = 0; i < labels.size(); ++i) list.push_back({int(ChooseGameFirst + i), labels[i].c_str()});
+    TASKDIALOGCONFIG config{};
+    config.cbSize = sizeof config;
+    config.hwndParent = window;
+    config.dwFlags = TDF_POSITION_RELATIVE_TO_WINDOW | TDF_ALLOW_DIALOG_CANCELLATION | TDF_USE_COMMAND_LINKS;
+    config.dwCommonButtons = TDCBF_CANCEL_BUTTON;
+    config.pszWindowTitle = L"Choose a game machine";
+    config.pszMainInstruction = L"This program has more than one game machine.";
+    config.cButtons = UINT(list.size());
+    config.pButtons = list.data();
+    config.nDefaultButton = ChooseGameFirst;
+    int pressed = 0;
+    if (FAILED(TaskDialogIndirect(&config, &pressed, nullptr, nullptr))) return -1;
+    return pressed >= ChooseGameFirst && pressed < ChooseGameFirst + int(list.size()) ? pressed - ChooseGameFirst : -1;
 }
 void OpenPage(const char *address)
 {

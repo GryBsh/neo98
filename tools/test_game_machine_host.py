@@ -69,8 +69,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import neo98  # noqa: E402
 import win98_c  # noqa: E402
 from native_app import ROOT, build_host  # noqa: E402
-from test_mac_app_host import clone_machine  # noqa: E402
-from test_single_instance_host import locked, wait_for  # noqa: E402
 
 IMPORTS = {
     'USER32': ['RegisterClassA@4', 'CreateWindowExA@48', 'DefWindowProcA@16', 'GetMessageA@16', 'DispatchMessageA@4',
@@ -151,6 +149,10 @@ DOS_PROGRAM = (bytes.fromhex('b43c31c9ba2001cd21721089c3b440b90300ba3201cd21b43e
 
 
 def main():
+    # Here and not at the top: tools/test_windows_game_machine.py takes the
+    # guest and the helpers of this file, and these two are the Mac's.
+    from test_mac_app_host import clone_machine
+    from test_single_instance_host import locked, wait_for
     out = neo98.output_directory('game-machine')
     for name in ('settings', 'logs', 'tmp', 'machine', 'outside'):
         shutil.rmtree(out / name, ignore_errors=True)

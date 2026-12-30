@@ -16,7 +16,8 @@ namespace WindowShell
 {
 enum class Action
 {
-    Open,          // File > Open program...; path set
+    Open,          // File > Open program...; path set. value 1: a path of Windows 98; 2: without the question about a game machine
+    OpenAsk,       // File > Ask about game machines when opening
     Quit,          // File > Quit
     Reboot,        // Machine > Restart
     Report,        // Machine > Write crash report
@@ -56,6 +57,7 @@ struct State
     bool fullscreen = false, paused = false, online = true;
     bool seamless = false, seamless_taskbar = false, seamless_icons = false;
     bool wifi = false;   // Windows 98 sees the wireless adapter of the PC
+    bool open_ask = true; // a program opened from the PC is asked about: normally or as a game machine
     std::string com[4];  // the endpoint of COM1 to COM4, empty without one (tools/host_comm.h)
     std::string cdrom;   // host path behind the CD-ROM drive, empty without one
     char cdrom_letter = 0;
@@ -83,7 +85,7 @@ struct State
                cdrom == other.cdrom && cdrom_letter == other.cdrom_letter && drive_d == other.drive_d && game == other.game &&
                states_save == other.states_save && states_last == other.states_last && games == other.games &&
                update == other.update && update_automatic == other.update_automatic && update_busy == other.update_busy &&
-               wifi == other.wifi && com[0] == other.com[0] && com[1] == other.com[1] && com[2] == other.com[2] &&
+               wifi == other.wifi && open_ask == other.open_ask && com[0] == other.com[0] && com[1] == other.com[1] && com[2] == other.com[2] &&
                com[3] == other.com[3];
     }
 };
@@ -135,6 +137,13 @@ bool ClipboardText(std::u16string &text);
 bool ClipboardImage(std::vector<unsigned char> &dib);
 // What a program of the guest copied; null leaves a kind out.
 bool SetClipboard(const char16_t *text, unsigned units, const unsigned char *dib, unsigned dib_bytes);
+// How to open a program of the PC: 1 normally, 2 as a game machine, 0 not at
+// all. `never` says the person does not want to be asked again. Without a
+// window nobody is asked, and the answer is 0.
+int AskOpen(const std::string &path, bool &never);
+// Which of the game machines of a program to start: its place in `names`, or
+// -1 for none.
+int ChooseGame(const std::vector<std::string> &names);
 // The host's own name for a menu item ("reboot", "scale2", "cdrom", ...), for
 // a script; `path` stands in for what the item's dialog would ask.
 bool Perform(const char *name, const char *path = nullptr);
