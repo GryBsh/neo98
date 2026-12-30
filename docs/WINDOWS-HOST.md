@@ -3,9 +3,9 @@
 Neo98 builds and runs on 64-bit Windows 10 and 11 with the compilers of
 MSYS2. This host is experimental and newer than the Linux one: the Windows
 98 desktop, its programs, MS-DOS programs, sound, networking, Direct3D on
-the graphics card, game machines with their saved states and the
-command-line host work; the seamless view does not yet (see
-[What is missing](#what-is-missing)).
+the graphics card, game machines with their saved states, the seamless
+view and the command-line host work ([What is missing](#what-is-missing)
+lists the rest).
 
 There are two programs, both in `build/native-app`:
 
@@ -149,7 +149,7 @@ and exits.
 | File | Open program…, Open as game machine…, Game machines, Quit |
 | Edit | Cut, Copy, Paste (Ctrl+X, C, V for the program in front) |
 | Machine | Pause, Restart, Save state, Load latest state, States…, Send Ctrl+Alt+Delete, Start menu, Write crash report |
-| View | Scale 1x to 4x, Full screen (F11) |
+| View | Scale 1x to 4x, Full screen (F11), Seamless view (Ctrl+Shift+S), Show Windows 98 taskbar in seamless view, Show Windows 98 desktop icons in seamless view |
 | Drives | Folder as drive D:…, Insert CD-ROM image…, Insert folder as CD-ROM…, Eject CD-ROM |
 | Network | Internet connected |
 
@@ -157,6 +157,44 @@ Ctrl+Alt lets go of a mouse that a game holds. Alt and F10 go to Windows
 98, not to the menu bar of the window. Without `--scale`, the window is as
 large as the monitor's scaling makes everything else. Text and pictures on
 the clipboard go both ways.
+
+### The seamless view
+
+View > Seamless view (Ctrl+Shift+S, or `--seamless` at the start) takes the
+window of Neo98 away and gives every window of Windows 98 a window of its
+own on the desktop of the PC, cut to the part of it that Windows 98 shows:
+a window behind another has the shape of what is left of it, and a menu or
+a tooltip is a small window that does not take the keyboard from its
+program.
+
+- The desktop of Windows 98 is as large as the work area of the monitor
+  the Neo98 window was on, divided by the scale, so its windows can be
+  moved over all of that monitor.
+- A program has a button on the taskbar of the PC, with its title; the
+  windows of one program are filed together. Close, Minimize and Restore
+  of that button are asked of Windows 98, and the window of the PC follows
+  what Windows 98 does with its own.
+- The window in front on the PC is the window in front in Windows 98, both
+  ways.
+- The taskbar of Windows 98 and the icons of its desktop are left out. The
+  two items of the View menu show them, the taskbar as a window at the
+  bottom of the work area, the icons behind all other windows
+  (`--seamless-taskbar`, `--seamless-icons`).
+- The menu bar is gone with the window, so Neo98 has an icon in the
+  notification area for this time: a click on it opens the Start menu of
+  Windows 98, a right click the menus of Neo98. Ctrl+Shift+S ends the view
+  as well.
+- A program that takes the whole screen (a display mode of its own,
+  DirectDraw's exclusive mode, an MS-DOS screen) gets the window of Neo98
+  for its time, and the view comes back after it. F11 leaves the view for
+  full screen and returns to it.
+- A file dropped on one of the windows is opened in Windows 98, as on the
+  window of Neo98.
+- `--seamless-layer` shows one window for all of Windows 98 instead, cut
+  to the shapes of its windows; `--seamless-no-dock` keeps the programs
+  off the taskbar of the PC.
+
+A game machine keeps the choice of this view with its other settings.
 
 ### Game machines and saved states
 
@@ -298,6 +336,20 @@ that chose the hosted Linux path now choose it on Windows too.
   loaded on the other. The window of the states is `tools/host_windows/state_window.cpp`, Win32
   with GDI+ for the pictures. The host has no `exec`: a load starts a
   second process and waits for it.
+- **The seamless view** (`tools/host_windows/seamless.h`) follows the X11
+  host: the windows, their shapes and their order come from
+  `tools/host_seamless.h`, which the hosts share, and every item of it is
+  one borderless SDL window, so keys and the mouse arrive as in the
+  host's own window. `tools/host_windows/seamless_shell.cpp` is the Win32
+  part behind a header without `<windows.h>`: the shape as a window
+  region, the picture with GDI from the pixels of the guest (read back
+  from the graphics card while the view is on; the direct way to the
+  screen is for the host's own window), the styles that give a window a
+  taskbar button or keep a menu from taking the keyboard, the owner of a
+  dialog, the order of the windows after each change, and the wishes of
+  the taskbar, which go to Windows 98 as `WM_CLOSE` and `WM_SYSCOMMAND`.
+  A new window is cloaked until its first picture is there. The icon of
+  the notification area is in `tools/host_windows/window_shell.cpp`.
 - **Ping** has no socket on Windows that a user without administrator
   rights may open. `socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP)` of the layer
   is a loopback datagram socket, and an echo request sent on it goes out
@@ -559,6 +611,21 @@ test has it:
   for infected and remove them; the folder of the checkout needs an
   exception then.
 
+### The seamless view
+
+`tools/test_windows_seamless.py` starts the host on a desktop of its own
+that nobody sees (`CreateDesktop`; `tools/windows_desktop.py`), which is to
+this host what Xvfb is to the X11 one: the windows of the view are real
+there, with their regions, owners, order and pictures (`PrintWindow`), and
+nothing appears on the desktop of the person at the PC. It checks Notepad
+with its menu and its Open dialog, the wishes of the taskbar, Explorer as
+the shell with the Start menu, the taskbar and the icons of Windows 98, a
+DirectDraw program in full screen and the one-window layer. Such a desktop
+has no window in front and no real mouse: which window has the keyboard,
+clicks with the mouse of the PC, the buttons of the taskbar and the menu
+of the notification icon are not part of the test. The host writes what
+its view holds to the file `NEO98_SEAMLESS_DUMP` names.
+
 ### Timed input
 
 The host tests drive the host with `NEO98_HOST_INPUT="seconds:action=value;..."`,
@@ -571,11 +638,16 @@ nothing the guest copies reaches it. `NEO98_HOST_SCREEN=WxH` stands in for
 the room the window has on the screen, and the host says the size of its
 window as the others do (`NEO98 HOST canvas`, `NEO98 HOST view`).
 `motion=x,y[,dx,dy]` is the hand on the mouse at a point of the window,
-and `windows=1` lists the guest windows that have a button on the taskbar.
+and `windows=1` lists the guest windows that have a button on the taskbar
+and, in the seamless view, the windows of the view. `press=x,y` and
+`release=x,y` are the left mouse button at a point of the window, in the
+seamless view at a point of the work area (SDL takes the place of a
+posted mouse message from the real pointer, so a test cannot post one),
+and `mask=FILE` writes the shapes of the view as a picture.
 Steps this host does not take yet, each named on the terminal when a script
 uses it: the clipboard of the PC (`pbtext`, `pbfiles`, `pbimage`, `pbdump`:
 a test must not write to the clipboard of the person at the PC, and the
-host has no private one yet), `hostshot` and `mask`, `hand`, `touch`,
+host has no private one yet), `hostshot`, `hand`, `touch`,
 `menu=describe` and the `native-` steps of the seamless view.
 `state-window=open`, `describe`, `select=NAME`, `load`, `save=NAME`,
 `rename=NAME`, `keep`, `delete`, `close` and `png=FILE` drive the window
@@ -589,14 +661,17 @@ of MSYS2 write a path, it is the file of the PC when there is one.
 
 - **DirectX of the stock installation is 6.1.** A game for DirectX 7 or
   later needs its runtime installed in Windows 98, as on a real PC.
-- **The seamless view.**
+- **Of the seamless view:** the pointer trails of Windows 98 are not
+  drawn (the X11 and the Wayland host draw them). Nothing can be dragged
+  from a window of Windows 98 to the PC, as on the other hosts. The
+  picture of a 3D program in a window comes back from the graphics card
+  for its window, which costs speed a game in full screen does not lose.
 - **Of saved states:** a 32-bit Windows program is saved and loaded on
   the engines of the PC alone. Where the "Windows Hypervisor Platform" is
   off, or with `NEO98_CPU=unicorn`, the host says so instead of saving,
   and a state that is loaded there starts the game over with the files of
   the state; a DOS game is saved everywhere. The menu items have no keys
-  yet, and a game machine keeps of its view the scale, full screen and the
-  network switch.
+  yet.
 - **Serial ports**, the hardware manager and the host devices service.
 - **An installer and updates.** There is no package; the host runs from
   its build folder, and setup runs from the command line. The setup
@@ -606,9 +681,14 @@ of MSYS2 write a path, it is the file of the PC when there is one.
   Hypervisor Platform" is off, everything runs in Unicorn, and the first
   start of the desktop takes about half a minute on a current PC instead
   of ten seconds.
-- **Some of the tests.** Of the 461 tests that need Windows 98, 401 pass
+- **Some of the tests.** Of the 462 tests that need Windows 98, 402 pass
   on the engines the host chooses by itself (`native+hv`, two at a time)
   and 39 need tools that are not in this tree: one pass over all of them
+  with the seamless view in the host, whose test is the one that came to
+  the 461 of before; `test_desktop_icon_mask_host.py` passes since the
+  host writes the mask of the view, and `test_process_legacy_native.py`
+  passes in one run of three (its program gives the guest a fixed number
+  of turns). Of those 461, 401 passed
   with game machines and saved states in the host, whose two tests are the
   ones that came to the 459 of before. Of those 459, 399 passed. That was
   the pass over the

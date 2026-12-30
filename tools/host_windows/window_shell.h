@@ -35,6 +35,9 @@ enum class Action
     StateSave,     // Machine > Save state; path: a name, empty for a quick save
     StateLoad,     // Machine > Load latest state; path: the id of a state, empty for the last
     StateList,     // Machine > States...: the window with all states (tools/host_state_window.h)
+    Seamless,        // View > Seamless view (tools/host_windows/seamless.h)
+    SeamlessTaskbar, // View > Windows 98 taskbar in the seamless view
+    SeamlessIcons,   // View > Desktop icons in the seamless view
 };
 struct Request
 {
@@ -47,6 +50,7 @@ struct State
 {
     unsigned scale = 1;
     bool fullscreen = false, paused = false, online = true;
+    bool seamless = false, seamless_taskbar = false, seamless_icons = false;
     std::string cdrom;   // host path behind the CD-ROM drive, empty without one
     char cdrom_letter = 0;
     std::string drive_d; // host path behind D:, empty without one
@@ -64,6 +68,7 @@ struct State
     bool operator==(const State &other) const
     {
         return scale == other.scale && fullscreen == other.fullscreen && paused == other.paused && online == other.online &&
+               seamless == other.seamless && seamless_taskbar == other.seamless_taskbar && seamless_icons == other.seamless_icons &&
                cdrom == other.cdrom && cdrom_letter == other.cdrom_letter && drive_d == other.drive_d && game == other.game &&
                states_save == other.states_save && states_last == other.states_last && games == other.games;
     }
@@ -82,6 +87,12 @@ bool Attach(SDL_Window *window);
 void *Handle();
 // Full screen shows the guest alone.
 void ShowMenu(bool show);
+// The seamless view hides the host's window, and its menu bar with it: an
+// icon in the notification area of the taskbar has the menu then (a click
+// with the right button), and opens the Start menu of Windows 98 (a click
+// with the left one).
+// False where the taskbar took no icon (no shell on the desktop).
+bool Tray(bool show);
 // A window of its own over the picture, for a renderer that shows its
 // pictures itself (Vulkan, tools/host_vulkan.h): a second swap chain cannot
 // share the window with SDL's. It takes no input, so the mouse still

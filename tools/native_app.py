@@ -346,16 +346,17 @@ def beside(binary, files):
 def build_windows_host(name, replaced, sanitized):
     """The window host of Windows, tools/neo98_windows.cpp: the runtime of
     build_fast with SDL2 and the Win32 part of the window
-    (tools/host_windows/window_shell.cpp, and the window of the saved states,
-    tools/host_windows/state_window.cpp), which is compiled without the
-    POSIX layer. docs/WINDOWS-HOST.md."""
+    (tools/host_windows/window_shell.cpp, the window of the saved states,
+    tools/host_windows/state_window.cpp, and the windows of the seamless
+    view, tools/host_windows/seamless_shell.cpp), which is compiled without
+    the POSIX layer. docs/WINDOWS-HOST.md."""
     host_layer_config()
     if sanitized:
         raise RuntimeError('The Windows host has no sanitizer build')
     from native_build import compile_objects
     cflags, library, runtime = windows_sdl()
     # zlib packs the machine of a saved state (tools/host_savestate.h).
-    libraries = [str(library), '-mwindows', '-lole32', '-luuid', '-lgdiplus', '-lz']
+    libraries = [str(library), '-mwindows', '-lole32', '-luuid', '-lgdiplus', '-ldwmapi', '-lz']
     # As on Linux: Vulkan unless NEO98_WITH_VULKAN=0 (--gpu none).
     with_vulkan = os.environ.get('NEO98_WITH_VULKAN', '1') == '1'
     if with_vulkan:
@@ -371,7 +372,8 @@ def build_windows_host(name, replaced, sanitized):
         cflags = [*cflags, '-DNEO98_WITH_VULKAN']
         libraries.append(str(loader))
         runtime = [*runtime, shaderc]
-    shell = compile_objects(ROOT, [ROOT / 'tools/host_windows/window_shell.cpp', ROOT / 'tools/host_windows/state_window.cpp'],
+    shell = compile_objects(ROOT, [ROOT / 'tools/host_windows/window_shell.cpp', ROOT / 'tools/host_windows/state_window.cpp',
+                                   ROOT / 'tools/host_windows/seamless_shell.cpp'],
                             ['-std=c++17', '-O2', '-g', '-D_WIN32_WINNT=0x0A00', '--no-default-config', *cflags],
                             neo98.tool_environment(), ROOT / 'build/native-app/object-cache-fast')
     # MS-DOS programs, as in the Linux host: the provider is linked in, and

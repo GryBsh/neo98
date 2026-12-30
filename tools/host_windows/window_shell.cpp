@@ -7,6 +7,7 @@
 #include <SDL.h>
 #include <SDL_syswm.h>
 #include <windows.h>
+#include <shellapi.h>
 #include <shobjidl.h>
 #include <cstdio>
 #include <cstring>
@@ -22,6 +23,7 @@ enum : unsigned
     IdCut, IdCopy, IdPaste,
     IdPause, IdReboot, IdCtrlAltDelete, IdStartMenu, IdReport,
     IdScale1, IdScale2, IdScale3, IdScale4, IdFullscreen,
+    IdSeamless, IdSeamlessTaskbar, IdSeamlessIcons,
     IdDriveD, IdCdromImage, IdCdromFolder, IdEject,
     IdNetwork,
     IdGameCreate, IdGameNone, IdStateSave, IdStateLoad, IdStates,
@@ -121,6 +123,9 @@ bool Command(unsigned id, const char *path = nullptr)
     case IdReport: Queue(Action::Report); return true;
     case IdScale1: case IdScale2: case IdScale3: case IdScale4: Queue(Action::Scale, int(id - IdScale1) + 1); return true;
     case IdFullscreen: Queue(Action::Fullscreen); return true;
+    case IdSeamless: Queue(Action::Seamless); return true;
+    case IdSeamlessTaskbar: Queue(Action::SeamlessTaskbar); return true;
+    case IdSeamlessIcons: Queue(Action::SeamlessIcons); return true;
     case IdDriveD: QueuePath(Action::ChooseDriveD, path, L"Folder for drive D:", true); return true;
     case IdCdromImage: QueuePath(Action::InsertCdrom, path, L"CD-ROM image", false, images, 2); return true;
     case IdCdromFolder: QueuePath(Action::InsertCdrom, path, L"Folder as CD-ROM", true); return true;
@@ -129,8 +134,62 @@ bool Command(unsigned id, const char *path = nullptr)
     }
     return false;
 }
+// The icon in the notification area while the seamless view hides the
+// window: its messages come to the window under this number.
+constexpr UINT TrayMessage = WM_APP + 1;
+UINT taskbar_created = 0;
+bool tray_shown = false;
+bool TrayIcon(bool add)
+{
+    NOTIFYICONDATAW icon{};
+    icon.cbSize = sizeof icon;
+    icon.hWnd = window;
+    icon.uID = 1;
+    if (add)
+    {
+        icon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        icon.uCallbackMessage = TrayMessage;
+        // The icon of the program (tools/native_app.py, windows_resources).
+        icon.hIcon = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                                    GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
+        if (!icon.hIcon) icon.hIcon = LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
+        wcscpy(icon.szTip, L"Neo98: click for the Start menu of Windows 98, right-click for the menu of Neo98");
+    }
+    return Shell_NotifyIconW(add ? NIM_ADD : NIM_DELETE, &icon) != 0;
+}
+// The menus of the bar as one menu at the pointer.
+void TrayMenu()
+{
+    if (before_menu) before_menu();
+    HMENU popup = CreatePopupMenu();
+    const int count = GetMenuItemCount(bar);
+    for (int i = 0; i < count; ++i)
+    {
+        wchar_t text[64] = {};
+        GetMenuStringW(bar, UINT(i), text, 64, MF_BYPOSITION);
+        AppendMenuW(popup, MF_POPUP, reinterpret_cast<UINT_PTR>(GetSubMenu(bar, i)), text);
+    }
+    POINT at{};
+    GetCursorPos(&at);
+    // A menu of a window that is not the active one never closes.
+    SetForegroundWindow(window);
+    const unsigned id = unsigned(TrackPopupMenu(popup, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, at.x, at.y, 0, window, nullptr));
+    // The menus stay the bar's.
+    for (int i = count; i-- > 0;) RemoveMenu(popup, UINT(i), MF_BYPOSITION);
+    DestroyMenu(popup);
+    PostMessageW(window, WM_NULL, 0, 0);
+    if (id) Command(id);
+}
 LRESULT CALLBACK Procedure(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
 {
+    if (message == TrayMessage)
+    {
+        if (LOWORD(lparam) == WM_LBUTTONUP) Queue(Action::StartMenu);
+        else if (LOWORD(lparam) == WM_RBUTTONUP || LOWORD(lparam) == WM_CONTEXTMENU) TrayMenu();
+        return 0;
+    }
+    // Explorer started again: its new taskbar knows no icon.
+    if (taskbar_created && message == taskbar_created && tray_shown) TrayIcon(true);
     // A choice in the menu bar; accelerators and controls have none here.
     if (message == WM_COMMAND && !lparam && HIWORD(wparam) == 0 && Command(LOWORD(wparam))) return 0;
     if (message == WM_ENTERMENULOOP && before_menu) before_menu();
@@ -232,6 +291,10 @@ bool Attach(SDL_Window *sdl_window)
     AppendMenuW(view, MF_STRING, IdScale4, L"Scale &4x");
     AppendMenuW(view, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(view, MF_STRING, IdFullscreen, L"&Full screen\tF11");
+    AppendMenuW(view, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(view, MF_STRING, IdSeamless, L"&Seamless view\tCtrl+Shift+S");
+    AppendMenuW(view, MF_STRING, IdSeamlessTaskbar, L"Show Windows 98 &taskbar in seamless view");
+    AppendMenuW(view, MF_STRING, IdSeamlessIcons, L"Show Windows 98 desktop &icons in seamless view");
     HMENU drives = Popup(bar, L"&Drives");
     AppendMenuW(drives, MF_STRING, IdDriveD, L"Folder as drive &D:...");
     AppendMenuW(drives, MF_SEPARATOR, 0, nullptr);
@@ -243,7 +306,15 @@ bool Attach(SDL_Window *sdl_window)
     previous = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(Procedure)));
     SetMenu(window, bar);
     shown_once = false;
+    taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
     return true;
+}
+bool Tray(bool show)
+{
+    if (!window) return false;
+    if (tray_shown == show) return true;
+    tray_shown = show;
+    return TrayIcon(show);
 }
 static HWND gpu_window = nullptr;
 bool GpuSurface(void *&module, void *&child)
@@ -316,6 +387,9 @@ void Update(const State &state)
     EnableMenuItem(bar, IdStates, state.game ? MF_ENABLED : MF_GRAYED);
     CheckMenuItem(bar, IdPause, state.paused ? MF_CHECKED : MF_UNCHECKED);
     CheckMenuItem(bar, IdFullscreen, state.fullscreen ? MF_CHECKED : MF_UNCHECKED);
+    CheckMenuItem(bar, IdSeamless, state.seamless ? MF_CHECKED : MF_UNCHECKED);
+    CheckMenuItem(bar, IdSeamlessTaskbar, state.seamless_taskbar ? MF_CHECKED : MF_UNCHECKED);
+    CheckMenuItem(bar, IdSeamlessIcons, state.seamless_icons ? MF_CHECKED : MF_UNCHECKED);
     CheckMenuItem(bar, IdNetwork, state.online ? MF_CHECKED : MF_UNCHECKED);
     CheckMenuRadioItem(bar, IdScale1, IdScale4, IdScale1 + (state.scale >= 1 && state.scale <= 4 ? state.scale - 1 : 0), MF_BYCOMMAND);
     EnableMenuItem(bar, IdEject, state.cdrom.empty() ? MF_GRAYED : MF_ENABLED);
@@ -337,7 +411,8 @@ bool Perform(const char *name, const char *path)
         {"open", IdOpen}, {"quit", IdQuit}, {"cut", IdCut}, {"copy", IdCopy}, {"paste", IdPaste},
         {"pause", IdPause}, {"reboot", IdReboot}, {"ctrl-alt-delete", IdCtrlAltDelete}, {"start-menu", IdStartMenu},
         {"report", IdReport}, {"scale1", IdScale1}, {"scale2", IdScale2}, {"scale3", IdScale3}, {"scale4", IdScale4},
-        {"fullscreen", IdFullscreen}, {"drive-d", IdDriveD}, {"cdrom", IdCdromImage}, {"eject", IdEject},
+        {"fullscreen", IdFullscreen}, {"seamless", IdSeamless}, {"seamless-taskbar", IdSeamlessTaskbar},
+        {"seamless-icons", IdSeamlessIcons}, {"drive-d", IdDriveD}, {"cdrom", IdCdromImage}, {"eject", IdEject},
         {"network", IdNetwork}, {"game-create", IdGameCreate}, {"state-save", IdStateSave}, {"state-load", IdStateLoad},
         {"states", IdStates}};
     // A game machine is named by its folder: the menu's items are numbered.

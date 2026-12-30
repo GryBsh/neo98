@@ -3,7 +3,9 @@
 // shows the guest's screen, with the keyboard, the mouse and the sound of the
 // PC. The machine around it is the one of the Linux hosts
 // (tools/linux_session.h); what the Linux window host has beyond that (GTK
-// menus, the seamless view, Kodi) has no counterpart here yet. Game machines
+// menus, Kodi) has no counterpart here yet. The seamless view shows every
+// window of the guest as a window of the PC's desktop
+// (tools/host_windows/seamless.h). Game machines
 // and their saved states are those of the Linux host
 // (tools/host_game_machine.h, tools/host_states_linux.h), with a window of
 // the states from Win32 (tools/host_windows/state_window.cpp); the test
@@ -29,6 +31,7 @@
 #include "host_game_machine_command_linux.h"
 #include "host_states_linux.h"
 #include "host_windows/window_shell.h"
+#include "host_windows/seamless.h"
 #include <algorithm>
 #include <map>
 #include <spawn.h>
@@ -218,6 +221,11 @@ struct GameMachine
         }
         options.scale = saved.scale;
         options.fullscreen = saved.fullscreen;
+        options.seamless = saved.seamless;
+        options.seamless_taskbar = saved.seamless_taskbar;
+        options.seamless_windows = saved.seamless_windows;
+        options.seamless_icons = saved.seamless_icons;
+        options.seamless_dock = saved.seamless_dock;
         options.offline = !saved.online;
         options.net_listen = saved.net_listen;
         options.wheel_focus = saved.wheel_focus;
@@ -265,10 +273,13 @@ struct GameMachine
         return true;
     }
     // What the person changed of the view is the game's from then on.
-    void Keep(unsigned scale, bool fullscreen, bool online)
+    void Keep(unsigned scale, bool fullscreen, bool online, bool seamless, const WindowsHost::SeamlessChoice &choice)
     {
-        if (folder.empty() || (saved.scale == int(scale) && saved.fullscreen == fullscreen && saved.online == online)) return;
+        if (folder.empty() || (saved.scale == int(scale) && saved.fullscreen == fullscreen && saved.online == online &&
+                               saved.seamless == seamless && saved.seamless_taskbar == choice.taskbar &&
+                               saved.seamless_icons == choice.icons)) return;
         saved.scale = int(scale); saved.fullscreen = fullscreen; saved.online = online;
+        saved.seamless = seamless; saved.seamless_taskbar = choice.taskbar; saved.seamless_icons = choice.icons;
         if (!HostSettings::Save(saved)) fprintf(stderr, "Could not save settings: %s\n", HostSettings::File().c_str());
     }
 };
@@ -321,7 +332,10 @@ int main(int argc, char **argv)
         if (!realpath(options.open_host.c_str(), real)) { fprintf(stderr, "Could not find %s\n", options.open_host.c_str()); return 2; }
         options.open_host = real;
     }
-    if (options.seamless) fprintf(stderr, "NEO98 HOST the seamless view is not available on Windows yet\n");
+    // Full screen and a desktop size of its own come before the seamless
+    // view; out of full screen the view comes back.
+    const bool seamless_after_fullscreen = options.seamless && options.fullscreen;
+    if (options.fullscreen || options.desktop_width) options.seamless = false;
     signal(SIGINT, Signal); signal(SIGTERM, Signal);
     SDL_SetMainReady();
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
@@ -332,10 +346,28 @@ int main(int argc, char **argv)
     Sdl sdl;
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) { fprintf(stderr, "SDL: %s\n", SDL_GetError()); return 1; }
     sdl.started = true;
+    unsigned scale = options.scale;
+    // The window is drawn in the pixels of its monitor (the manifest,
+    // tools/host_windows/neo98.manifest): without --scale it is as large as
+    // Windows shows everything else there.
+    bool scale_named = false;
+    for (int i = 1; i < argc; ++i) scale_named |= !strcmp(argv[i], "--scale");
+    if (float dpi = 0; !scale_named && !SDL_GetDisplayDPI(0, nullptr, &dpi, nullptr) && dpi > 0)
+        scale = unsigned(std::clamp(int(std::lround(dpi / 96)), 1, 4));
+    WindowsHost::Seamless seamless;
+    // The seamless view: the desktop of the guest is the work area of the
+    // PC's monitor, there before the display driver starts.
+    if (options.seamless)
+    {
+        int desktop_width = 0, desktop_height = 0;
+        WindowsHost::Seamless::Desktop(seamless.Area(nullptr, int(scale)), int(scale), desktop_width, desktop_height);
+        X86::Application::SetHostDisplay(desktop_width, desktop_height, false);
+        X86::Application::SetHostWorkArea(!options.seamless_taskbar);
+    }
     // Without a desktop size of the host's, the size that fills the screen
     // in full screen is a mode of the display like any other, there before
     // the first program reads the registry's mode.
-    if (!options.desktop_width)
+    else if (!options.desktop_width)
     {
         SDL_Rect full{};
         if (!SDL_GetDisplayBounds(0, &full)) X86::Application::OfferHostScreen(full.w, full.h);
@@ -422,14 +454,6 @@ int main(int argc, char **argv)
 
     int width = 0, height = 0;
     User::PixelsSize(width, height);
-    unsigned scale = options.scale;
-    // The window is drawn in the pixels of its monitor (the manifest,
-    // tools/host_windows/neo98.manifest): without --scale it is as large as
-    // Windows shows everything else there.
-    bool scale_named = false;
-    for (int i = 1; i < argc; ++i) scale_named |= !strcmp(argv[i], "--scale");
-    if (float dpi = 0; !scale_named && !SDL_GetDisplayDPI(0, nullptr, &dpi, nullptr) && dpi > 0)
-        scale = unsigned(std::clamp(int(std::lround(dpi / 96)), 1, 4));
     bool fullscreen = options.fullscreen;
     // The window for a canvas: as many points per pixel as the scale says,
     // fewer where the screen is smaller. The frame and the menu bar take
@@ -449,7 +473,8 @@ int main(int argc, char **argv)
     window_size(width, height, window_width, window_height);
     std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> window(
         SDL_CreateWindow("Neo98", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, window_width, window_height,
-                         SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | (fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0)),
+                         SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | (fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0) |
+                             (options.seamless ? SDL_WINDOW_HIDDEN : 0)),
         SDL_DestroyWindow);
     if (!window) { fprintf(stderr, "SDL window: %s\n", SDL_GetError()); return 1; }
     std::unique_ptr<SDL_Renderer, decltype(&SDL_DestroyRenderer)> renderer(
@@ -490,9 +515,24 @@ int main(int argc, char **argv)
     (void)gpu_backend;
 #endif
 
+    // The seamless view (tools/host_windows/seamless.h). `seamless_wanted`
+    // is what the person chose; `seamless_enabled` says that the windows of
+    // the guest are shown that way right now, which a program that takes the
+    // whole screen ends for its time.
+    bool seamless_wanted = options.seamless;
+    static bool seamless_enabled;
+    seamless_enabled = options.seamless;
+    bool fullscreen_from_seamless = seamless_after_fullscreen;
+    WindowsHost::SeamlessChoice seamless_choice{options.seamless_taskbar, options.seamless_icons, options.seamless_windows,
+                                                options.seamless_dock};
     // SetCursorPos of the guest moves the pointer of the PC.
-    X86::Application::SetHostCursorProvider(renderer.get(), [](void *context, int x, int y) {
-        auto *renderer = static_cast<SDL_Renderer *>(context);
+    struct CursorMove { SDL_Renderer *renderer; WindowsHost::Seamless *seamless; };
+    static CursorMove cursor_move;
+    cursor_move = {renderer.get(), &seamless};
+    X86::Application::SetHostCursorProvider(&cursor_move, [](void *context, int x, int y) {
+        auto &move = *static_cast<CursorMove *>(context);
+        if (seamless_enabled) { move.seamless->Warp(x, y); return; }
+        auto *renderer = move.renderer;
         int guest_width = 0, guest_height = 0, depth = 0, canvas_width = 0, canvas_height = 0;
         User::ScreenMode(guest_width, guest_height, depth);
         User::PixelsSize(canvas_width, canvas_height);
@@ -531,7 +571,8 @@ int main(int argc, char **argv)
     });
     const bool headless = SDL_GetCurrentVideoDriver() && !strcmp(SDL_GetCurrentVideoDriver(), "dummy");
     ClipboardBridge clipboard(!headless);
-    User::ShowPointer(true);
+    // In the seamless view the pointer of the PC shows the guest's cursor.
+    User::ShowPointer(!seamless_enabled);
     // --wheel-focus: the wheel scrolls the window with the focus, as in
     // Windows 98, and not the one under the pointer. NEO98_WHEEL_FOCUS=1 is
     // the option for a test, as in the other hosts.
@@ -592,6 +633,41 @@ int main(int argc, char **argv)
         }
         say_window(true);
     };
+    bool texture_dirty = true;
+    // The windows of the guest on the PC's desktop in place of the host's
+    // window, or that window again. The host's window goes when the first
+    // windows of the view are there (`seamless_fresh`), so that the keyboard
+    // passes to one of them and not to another program.
+    bool seamless_fresh = seamless_enabled;
+    const auto show_seamless = [&](bool value) {
+        seamless_enabled = value;
+        User::ShowPointer(!value);
+        // The menu is at the icon in the notification area meanwhile.
+        if (const bool icon = WindowShell::Tray(value); value) printf("NEO98 HOST seamless tray=%d\n", icon ? 1 : 0);
+        seamless_fresh = value;
+        if (value) return;
+        seamless.Close();
+        SDL_ShowWindow(window.get());
+        SDL_RaiseWindow(window.get());
+        texture_dirty = true;
+    };
+    const auto set_seamless = [&](bool value) {
+        seamless_wanted = value;
+        int desktop_width = 0, desktop_height = 0;
+        WindowsHost::Seamless::Desktop(seamless.Area(window.get(), int(scale)), int(scale), desktop_width, desktop_height);
+        X86::Application::SetHostDisplay(value ? desktop_width : 0, value ? desktop_height : 0, true);
+        // Back to the size the registry names, with the full-screen size a
+        // mode again in place of the seamless one.
+        if (SDL_Rect full{}; !value && !SDL_GetDisplayBounds(0, &full)) X86::Application::OfferHostScreen(full.w, full.h);
+        X86::Application::SetHostWorkArea(value && !seamless_choice.taskbar);
+        // The view begins when the guest's desktop has the size of the work
+        // area (the loop below); it ends at once.
+        if (!value && seamless_enabled) show_seamless(false);
+        printf("NEO98 HOST seamless=%d\n", value ? 1 : 0);
+        fflush(stdout);
+    };
+    if (seamless_enabled) printf("NEO98 HOST seamless tray=%d\n", WindowShell::Tray(true) ? 1 : 0);
+    struct TrayEnd { ~TrayEnd() { WindowShell::Tray(false); } } tray_end;
 
     const bool input_trace = getenv("NEO98_HOST_INPUT_TRACE") != nullptr;
     const auto start = std::chrono::steady_clock::now();
@@ -600,7 +676,7 @@ int main(int argc, char **argv)
     unsigned long long last_console_hash = 0, last_frame = User::FrameSerial();
     const unsigned char *last_console = nullptr;
     bool running = true, expired = false, reboot = false, exitwindows_reboot = false, dos_mode_next = false;
-    bool texture_dirty = true, paused = false, online = !options.offline;
+    bool paused = false, online = !options.offline;
     // `paused`: the machine stands. `user_paused`: the person, a script or a
     // loaded state asked for that; while a state is saved or its list is open
     // the two differ. `standing`: after a load, until a key or a click.
@@ -694,8 +770,8 @@ int main(int argc, char **argv)
     // Its distance runs from the point where the guest's pointer was last
     // put; motion=x,y,dx,dy names the distance too. It reaches the guest as a
     // movement of the real mouse does, without the way through SDL's queue.
-    // windows=1 prints the work area and the guest windows that have a button
-    // on the taskbar; this host has no seamless view and says so.
+    // windows=1 prints the work area, the windows of the seamless view and
+    // the guest windows that have a button on the taskbar.
     LinuxHost::host_step = [&](const std::string &action, const std::string &value, int x, int y) {
         if (action == "motion")
         {
@@ -706,6 +782,35 @@ int main(int argc, char **argv)
             float canvas_x = 0, canvas_y = 0;
             SDL_RenderWindowToLogical(renderer.get(), at_x, at_y, &canvas_x, &canvas_y);
             if (!paused && !mouse_hold.released) deliver_motion(int(canvas_x), int(canvas_y), distance_x, distance_y);
+            return true;
+        }
+        if (action == "press" || action == "release")
+        {
+            // press=x,y and release=x,y: the left button as an event of SDL,
+            // the way of the real mouse. In the seamless view the point is
+            // one of the work area in pixels of the PC, and the window of
+            // the view that shows there gets the event; the release goes to
+            // the window of the press, as the mouse held by a window does.
+            static unsigned pressed_window;
+            static int pressed_left, pressed_top;
+            SDL_Event button{};
+            button.type = action == "press" ? SDL_MOUSEBUTTONDOWN : SDL_MOUSEBUTTONUP;
+            button.button.windowID = SDL_GetWindowID(window.get());
+            button.button.button = SDL_BUTTON_LEFT;
+            button.button.state = action == "press" ? SDL_PRESSED : SDL_RELEASED;
+            button.button.x = x; button.button.y = y;
+            if (seamless_enabled)
+            {
+                if (action == "press" && !seamless.At(x, y, pressed_window, pressed_left, pressed_top))
+                {
+                    printf("NEO98 HOST input press %d,%d outside the windows of the view\n", x, y);
+                    pressed_window = 0;
+                }
+                if (!pressed_window) return true;
+                button.button.windowID = pressed_window;
+                button.button.x = x - pressed_left; button.button.y = y - pressed_top;
+            }
+            SDL_PushEvent(&button);
             return true;
         }
         if (action == "state-window")
@@ -720,7 +825,9 @@ int main(int argc, char **argv)
         {
             if (Gdi::RECT work{}; User::WorkArea(&work))
                 printf("NEO98 HOST seamless work=%d,%d,%d,%d\n", work.left, work.top, work.right, work.bottom);
-            printf("NEO98 HOST seamless items 0 mode=off native=0\n");
+            printf("NEO98 HOST seamless items %u mode=%s native=%u\n", seamless_enabled ? seamless.Windows() : 0,
+                   !seamless_enabled ? "off" : seamless_choice.windows ? "windows" : "layer", seamless_enabled ? seamless.Windows() : 0);
+            if (seamless_enabled) seamless.Print(stdout);
             unsigned handles[User::WindowCapacity], count = 0;
             if (User::WindowSnapshot(0, handles, User::WindowCapacity, count))
                 for (unsigned i = 0; i < count; ++i)
@@ -732,11 +839,18 @@ int main(int argc, char **argv)
         }
         return false;
     };
+    // mask=FILE: what the seamless view shows of the guest's screen, as a
+    // picture with the rest left clear (tools/host_seamless.h).
+    LinuxHost::mask_shot = [&](const std::string &path) {
+        const bool okay = seamless_enabled && seamless.WriteMask(path, seamless_choice, User::Pixels());
+        printf("NEO98 HOST seamless mask %s %s\n", path.c_str(), okay ? "written" : "refused");
+        fflush(stdout);
+    };
     struct ScriptEnd
     {
         ~ScriptEnd()
         {
-            LinuxGtk::resize = nullptr;
+            LinuxGtk::resize = nullptr; LinuxHost::mask_shot = nullptr;
             LinuxHost::scroll_input = nullptr; LinuxHost::focus_input = nullptr;
             LinuxHost::machine_step = nullptr; LinuxHost::hold_steps = nullptr; LinuxHost::host_step = nullptr;
         }
@@ -856,16 +970,35 @@ int main(int argc, char **argv)
             if (event.type == SDL_QUIT) running = false;
             else if (event.type == SDL_WINDOWEVENT && event.window.event == SDL_WINDOWEVENT_FOCUS_LOST)
             {
+                // From one window of the seamless view to another the guest
+                // keeps the keyboard: only another program takes it.
+                if (seamless_enabled && SeamlessShell::Active()) continue;
                 release_input();
                 X86::Application::HostActivation(false);
             }
             else if (event.type == SDL_WINDOWEVENT && event.window.event == SDL_WINDOWEVENT_FOCUS_GAINED)
+            {
                 X86::Application::HostActivation(true);
+                // The person chose a window on the PC's desktop (a click, its
+                // taskbar button, Alt+Tab): the guest brings its own forward.
+                if (seamless_enabled)
+                    if (const unsigned h = seamless.Guest(event.window.windowID); h && h < 0xffff0000u)
+                    {
+                        seamless.Activated();
+                        X86::Application::RequestForeground(h);
+                    }
+            }
             else if (event.type == SDL_WINDOWEVENT && (event.window.event == SDL_WINDOWEVENT_EXPOSED ||
                                                        event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED))
                 texture_dirty = true;
             else if (event.type == SDL_KEYDOWN && event.key.keysym.sym == SDLK_F11 && !event.key.repeat)
-                set_fullscreen(!fullscreen);
+                WindowShell::Perform("fullscreen");
+            // Ctrl+Shift+S: the seamless view and back, as in the Linux host.
+            else if (event.type == SDL_KEYDOWN && (event.key.keysym.mod & KMOD_CTRL) && (event.key.keysym.mod & KMOD_SHIFT) &&
+                     event.key.keysym.sym == SDLK_s)
+            {
+                if (!event.key.repeat) WindowShell::Perform("seamless");
+            }
             // The first key or click after a load only lets the machine go on.
             else if (event.type == SDL_MOUSEBUTTONDOWN && state_go_on()) continue;
             else if (event.type == SDL_KEYDOWN && !event.key.repeat && !(event.key.keysym.mod & KMOD_CTRL) &&
@@ -895,6 +1028,25 @@ int main(int argc, char **argv)
                     else held_keys.erase(event.key.keysym.scancode);
                     session.app->RawKey(key.vk, 0, event.type == SDL_KEYDOWN, key.scan, key.extended);
                 }
+            }
+            else if (event.type == SDL_MOUSEMOTION && !paused && seamless_enabled)
+            {
+                // A point of one of the view's windows is a point of the
+                // guest's screen.
+                int x = event.motion.x, y = event.motion.y;
+                unsigned guest = 0;
+                if (seamless.Translate(event.motion.windowID, x, y, guest)) session.app->MouseButtons(x, y, buttons);
+            }
+            else if ((event.type == SDL_MOUSEBUTTONDOWN || event.type == SDL_MOUSEBUTTONUP) && !paused && seamless_enabled)
+            {
+                int x = event.button.x, y = event.button.y;
+                unsigned guest = 0;
+                if (!seamless.Translate(event.button.windowID, x, y, guest)) continue;
+                mouse_hold.released = false;
+                buttons = HostMouseButtons::Apply(buttons, event.button.button, event.type == SDL_MOUSEBUTTONDOWN);
+                session.app->MouseButtons(x, y, buttons);
+                // The buttons stay this window's while one is down.
+                SDL_CaptureMouse(buttons ? SDL_TRUE : SDL_FALSE);
             }
             else if (event.type == SDL_MOUSEMOTION && !paused && !mouse_hold.released)
             {
@@ -949,6 +1101,18 @@ int main(int argc, char **argv)
                 SDL_free(event.drop.file);
             }
         }
+        // What the person asked of a window of the seamless view through the
+        // PC's taskbar: the guest decides, and the view follows its window.
+        for (SeamlessShell::Event wish; SeamlessShell::Next(wish);)
+            // The one window of the layer stands for all of Windows 98: its
+            // close is the close of the host's window.
+            if (wish.guest == 0xfffffff0u && wish.wish == SeamlessShell::Wish::Close) WindowShell::Perform("quit");
+            else if (wish.guest && wish.guest < 0xffff0000u)
+            {
+                using Wish = SeamlessShell::Wish;
+                if (wish.wish == Wish::Close) User::PostMessage(wish.guest, 0x10, 0, 0);
+                else User::PostMessage(wish.guest, 0x112, wish.wish == Wish::Minimize ? 0xf020 : 0xf120, 0);
+            }
         // NEO98_HOST_MENU="seconds:item;..." runs items of the menu as the
         // other hosts take them: each step waits its seconds after the
         // previous one.
@@ -977,8 +1141,11 @@ int main(int argc, char **argv)
             HostSingle::Take(handed);
             for (const auto &line : handed)
             {
-                SDL_RestoreWindow(window.get());
-                SDL_RaiseWindow(window.get());
+                if (!seamless_enabled)
+                {
+                    SDL_RestoreWindow(window.get());
+                    SDL_RaiseWindow(window.get());
+                }
                 // --exe hands a path of Windows 98 over ("C:\\..."), --open-host
                 // a file of the PC ("C:/...").
                 if (line.compare(0, 5, "open ") == 0)
@@ -1119,6 +1286,8 @@ int main(int argc, char **argv)
                 if (make.program.empty()) map_host_file(path, make.program);
                 if (!guest_path) make.program_file = path;
                 make.source.scale = int(scale);
+                make.source.seamless = seamless_wanted;
+                make.source.seamless_windows = seamless_choice.windows;
                 make.source.online = online;
                 make.source.net_listen = options.net_listen;
                 for (const auto &root : roots)
@@ -1135,7 +1304,35 @@ int main(int argc, char **argv)
                 else
                     fprintf(stderr, "NEO98 game machine created name=%s folder=%s\n", result.name.c_str(), result.folder.c_str());
             }
-            else if (request.action == Action::Fullscreen) set_fullscreen(!fullscreen);
+            else if (request.action == Action::Fullscreen)
+            {
+                // Full screen is the host's window: the seamless view makes
+                // way for it and comes back after it.
+                const bool value = !fullscreen;
+                if (value && seamless_wanted)
+                {
+                    fullscreen_from_seamless = true;
+                    set_seamless(false);
+                }
+                set_fullscreen(value);
+                if (!value && fullscreen_from_seamless)
+                {
+                    fullscreen_from_seamless = false;
+                    set_seamless(true);
+                }
+            }
+            else if (request.action == Action::Seamless)
+            {
+                if (fullscreen) set_fullscreen(false);
+                fullscreen_from_seamless = false;
+                set_seamless(!seamless_wanted);
+            }
+            else if (request.action == Action::SeamlessTaskbar)
+            {
+                seamless_choice.taskbar = !seamless_choice.taskbar;
+                X86::Application::SetHostWorkArea(seamless_wanted && !seamless_choice.taskbar);
+            }
+            else if (request.action == Action::SeamlessIcons) seamless_choice.icons = !seamless_choice.icons;
             else if (request.action == Action::Scale) set_scale(unsigned(request.value));
             else if (request.action == Action::Network)
             {
@@ -1148,13 +1345,23 @@ int main(int argc, char **argv)
                 X86::Application::HostActivation(true);
                 session.app->Key(unsigned(request.value), 0, false, true);
                 session.app->KeyUp(unsigned(request.value));
+                if (seamless_enabled) seamless.Raise();
             }
             else if (request.action == Action::StartMenu)
             {
                 // A press on the Start button, as the other hosts do it.
                 X86::Application::HostActivation(true);
                 Gdi::RECT bar = {};
-                if (const unsigned tray = User::FindWindow("Shell_TrayWnd", nullptr); tray && User::GetWindowRect(tray, &bar))
+                const unsigned tray = User::FindWindow("Shell_TrayWnd", nullptr);
+                // Without the taskbar on the screen the button gets the click
+                // itself, as in the Linux host.
+                if (const unsigned button = tray ? User::FindWindowEx(tray, 0, "Button", nullptr) : 0;
+                    seamless_enabled && !seamless_choice.taskbar && button)
+                {
+                    User::PostMessage(button, 0x201, 1, 10 | (10 << 16));
+                    User::PostMessage(button, 0x202, 0, 10 | (10 << 16));
+                }
+                else if (tray && User::GetWindowRect(tray, &bar))
                 {
                     session.app->MouseButtons(std::max(0, bar.left) + 20, std::max(0, bar.top) + 14, 1);
                     session.app->MouseButtons(std::max(0, bar.left) + 20, std::max(0, bar.top) + 14, 0);
@@ -1162,6 +1369,8 @@ int main(int argc, char **argv)
             }
         }
         shell_state.scale = scale; shell_state.fullscreen = fullscreen; shell_state.paused = paused; shell_state.online = online;
+        shell_state.seamless = seamless_wanted; shell_state.seamless_taskbar = seamless_choice.taskbar;
+        shell_state.seamless_icons = seamless_choice.icons;
         if (const auto now = std::chrono::steady_clock::now(); shell_state.game && now >= next_state_menu)
         {
             shell_state.states_save = states.Blocked().empty();
@@ -1201,8 +1410,11 @@ int main(int argc, char **argv)
         clipboard.Pump();
         // The pointer of the PC makes way for the guest's over its screen.
         const bool mouse_in_guest = SDL_GetMouseFocus() == window.get();
-        SDL_ShowCursor(mouse_in_guest && !last_console && !mouse_hold.released && !paused ? SDL_DISABLE : SDL_ENABLE);
-        User::ShowPointer(mouse_in_guest && !last_console);
+        if (!seamless_enabled)
+        {
+            SDL_ShowCursor(mouse_in_guest && !last_console && !mouse_hold.released && !paused ? SDL_DISABLE : SDL_ENABLE);
+            User::ShowPointer(mouse_in_guest && !last_console);
+        }
 
         texture_dirty |= User::Render();
         User::PixelsSize(width, height);
@@ -1236,6 +1448,63 @@ int main(int argc, char **argv)
             printf("NEO98 HOST screen %dx%d\n", width, height);
         }
         const auto now = std::chrono::steady_clock::now();
+        // The seamless view shows the desktop of the guest. A program that
+        // takes the whole screen (a display mode of its own, DirectDraw's
+        // exclusive mode, a DOS screen) has the host's window for its time.
+        int overlay_width = 0, overlay_height = 0;
+        unsigned overlay_serial = 0;
+        const bool program_view = last_console || User::ScreenModeActive() || User::ExclusiveMode() ||
+                                  User::Overlay(overlay_width, overlay_height, overlay_serial) != nullptr;
+        bool native_view = seamless_wanted && !fullscreen && !program_view;
+        if (native_view)
+        {
+            int wanted_width = 0, wanted_height = 0, desktop_width = 0, desktop_height = 0;
+            X86::Application::HostDisplay(wanted_width, wanted_height);
+            WindowsHost::Seamless::Desktop(seamless.Area(window.get(), int(scale)), int(scale), desktop_width, desktop_height);
+            // The guest refused the size: the view is off again.
+            if (!X86::Application::HostDisplayPending() && !wanted_width) seamless_wanted = native_view = false;
+            else
+            {
+                // Another scale, or another work area of the PC.
+                if (wanted_width != desktop_width || wanted_height != desktop_height)
+                    X86::Application::SetHostDisplay(desktop_width, desktop_height, true);
+                native_view = width == desktop_width && height == desktop_height;
+            }
+        }
+        if (native_view != seamless_enabled)
+        {
+            show_seamless(native_view);
+            printf("NEO98 HOST seamless presentation=%d program=%d\n", native_view ? 1 : 0, program_view ? 1 : 0);
+            fflush(stdout);
+        }
+        if (seamless_enabled)
+        {
+#ifdef NEO98_WITH_VULKAN
+            // The picture comes back from the GPU for the windows of the view.
+            scanout_enabled = false;
+            if (!pixels && !last_console) pixels = User::Pixels();
+#endif
+            if (now - last_present >= std::chrono::milliseconds(16))
+            {
+                seamless.Present(window.get(), int(scale), seamless_choice, pixels, texture_dirty);
+                last_present = now;
+                texture_dirty = false;
+                if (seamless_fresh)
+                {
+                    // The first windows are there and one has the keyboard:
+                    // the host's window goes.
+                    seamless_fresh = false;
+                    SDL_HideWindow(window.get());
+                }
+                // The menu of the notification area left the host's hidden
+                // window as the active one.
+                else if (SeamlessShell::IsActive(WindowShell::Handle())) seamless.Raise();
+                if (const char *path = getenv("NEO98_SEAMLESS_DUMP")) seamless.Describe(path);
+            }
+            if (options.seconds && now - start >= std::chrono::seconds(options.seconds)) { expired = true; break; }
+            if (paused || !session.app->SystemRunnable()) SDL_Delay(1);
+            continue;
+        }
         bool gpu_shown = false;
 #ifdef NEO98_WITH_VULKAN
         // A picture that lies on the GPU goes from there to the screen.
@@ -1283,8 +1552,9 @@ int main(int argc, char **argv)
         if (paused || !session.app->SystemRunnable()) SDL_Delay(1);
     }
     HostState::ProbeReport();
+    seamless.Close();
     if (paused) pause_machine(false);
-    game.Keep(scale, fullscreen, online);
+    game.Keep(scale, fullscreen, online, seamless_wanted || fullscreen_from_seamless, seamless_choice);
     if (expired || !options.quiet) session.Describe();
     if (session.app->Status() == X86::Application::Exited || session.app->Status() == X86::Application::Failed)
     {
@@ -1317,7 +1587,8 @@ int main(int argc, char **argv)
             if ((!strcmp(argv[i], "--scale") || !strcmp(argv[i], "--open-host") || !strcmp(argv[i], "--load-state")) && i + 1 < argc)
             { ++i; continue; }
             if (!strcmp(argv[i], "--fullscreen") || !strcmp(argv[i], "--no-fullscreen") ||
-                !strcmp(argv[i], "--online") || !strcmp(argv[i], "--offline")) continue;
+                !strcmp(argv[i], "--online") || !strcmp(argv[i], "--offline") || !strncmp(argv[i], "--seamless", 10) ||
+                !strcmp(argv[i], "--no-seamless")) continue;
             // What the menu put into a drive replaces what the start named.
             if ((!strcmp(argv[i], "--drive") || !strcmp(argv[i], "--drive-readonly")) && i + 1 < argc && !added_drive_d.empty() &&
                 (argv[i + 1][0] == 'D' || argv[i + 1][0] == 'd') && argv[i + 1][1] == '=') { ++i; continue; }
@@ -1337,6 +1608,11 @@ int main(int argc, char **argv)
                 arguments.emplace_back(std::string(1, medium.first) + "=" + medium.second);
             }
         arguments.emplace_back(fullscreen ? "--fullscreen" : "--no-fullscreen");
+        arguments.emplace_back(seamless_wanted || fullscreen_from_seamless ? "--seamless" : "--no-seamless");
+        arguments.emplace_back(seamless_choice.taskbar ? "--seamless-taskbar" : "--seamless-no-taskbar");
+        arguments.emplace_back(seamless_choice.windows ? "--seamless-windows" : "--seamless-layer");
+        arguments.emplace_back(seamless_choice.icons ? "--seamless-icons" : "--seamless-no-icons");
+        arguments.emplace_back(seamless_choice.listed ? "--seamless-dock" : "--seamless-no-dock");
         arguments.emplace_back(online ? "--online" : "--offline");
         arguments.emplace_back("--scale");
         arguments.emplace_back(std::to_string(scale));

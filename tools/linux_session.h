@@ -182,7 +182,13 @@ inline void Help(bool window)
 #ifdef _WIN32
     if (window) puts("  --scale N              Window pixels per guest pixel, 1 to 4\n"
                      "  --fullscreen           Start in full screen\n"
-                     "  F11 toggles full screen; Ctrl+Alt lets go of a mouse a game holds.");
+                     "  --seamless             Show guest windows on the desktop of the PC\n"
+                     "  --no-seamless          Show the guest desktop in one window\n"
+                     "  --seamless-taskbar     Show the taskbar of Windows 98 in the seamless view\n"
+                     "  --seamless-icons       Show the icons of its desktop there\n"
+                     "  --game-machine FOLDER  Game machine with separate write layers\n"
+                     "  F11 toggles full screen, Ctrl+Shift+S the seamless view;\n"
+                     "  Ctrl+Alt lets go of a mouse a game holds.");
 #else
     if (window) puts("  --seamless             Show guest windows on the Linux desktop\n"
                      "  --no-seamless          Show the guest desktop in one window\n"
